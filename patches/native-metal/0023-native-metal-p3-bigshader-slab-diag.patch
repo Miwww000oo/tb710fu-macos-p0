@@ -1,0 +1,98 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2352,9 +2352,9 @@ struct NMV2PendingSmallSlice {
+ };
+ 
+ // nm03 P0-3: 256 KiB append-only IR3 shader binary slab (256B aligned, <=64 KiB shaders).
+-static constexpr uint64_t kNMV2ShaderSlabBytes = 1024ULL * 1024ULL;
++static constexpr uint64_t kNMV2ShaderSlabBytes = 2048ULL * 1024ULL;
+ static constexpr uint64_t kNMV2ShaderSlabAlign = 256ULL;
+-static constexpr uint64_t kNMV2ShaderSlabMaxAllocBytes = 64ULL * 1024ULL;
++static constexpr uint64_t kNMV2ShaderSlabMaxAllocBytes = 512ULL * 1024ULL;
+ 
+ @interface NMV2ShaderBinarySlab : NSObject {
+ @public
+@@ -4799,6 +4799,8 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+         if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
+         return NO;
+     }
++    const uint64_t shader_t0 = nm_v2_uptime_ns();
++    uint64_t shader_slab_ns = 0ULL;
+     const bool hasImm = (immBytes > 0ULL && immSrc != nullptr);
+     const uint64_t immOff = hasImm ? ((codeBytes + 63ULL) & ~63ULL) : 0ULL;
+     const uint64_t immPadded = hasImm ? ((immBytes + 63ULL) & ~63ULL) : 0ULL;
+@@ -4822,10 +4824,13 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+     };
+ 
+     if (totalBytes > kNMV2ShaderSlabMaxAllocBytes) {
++        const uint64_t big_t0 = nm_v2_uptime_ns();
+         NmV2ResourceInfo info{};
+         int32_t rc = nm_v2_resource_alloc(_dev, NM_RES_SHADER_BINARY, totalBytes, 4096, NM_FMT_NONE,
+                                           (uint32_t)totalBytes, 1u, (uint32_t)totalBytes, 0ULL, &info);
++        bool big_retry = false;
+         if (rc != NM_V2_OK || info.token_id == 0 || !info.cpu_ptr) {
++            big_retry = true;
+             [self _reclaimGpuMemoryForAllocFailure];
+             info = NmV2ResourceInfo{};
+             rc = nm_v2_resource_alloc(_dev, NM_RES_SHADER_BINARY, totalBytes, 4096, NM_FMT_NONE,
+@@ -4835,9 +4840,21 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+                 return NO;
+             }
+         }
++        const uint64_t big_alloc_ns = nm_v2_uptime_ns() - big_t0;
++        const uint64_t write_t0 = nm_v2_uptime_ns();
+         populateBytes(info.cpu_ptr, totalBytes);
+         nm_v2_resource_mark_cpu_written(_dev, info.token_id, info.token_generation,
+                                         info.token_kind, info.token_flags);
++        const uint64_t write_ns = nm_v2_uptime_ns() - write_t0;
++        const uint64_t shader_total_ns = nm_v2_uptime_ns() - shader_t0;
++        if (shader_total_ns >= 2000000ull || big_retry) {
++            os_log(nm_v2_os_log(),
++                   "nmv2-shader-evt pid=%d big=1 bytes=%llu total_us=%llu slab_us=%llu write_us=%llu retry=%d",
++                   (int)getpid(), (unsigned long long)totalBytes,
++                   (unsigned long long)(shader_total_ns / 1000ull),
++                   (unsigned long long)(big_alloc_ns / 1000ull),
++                   (unsigned long long)(write_ns / 1000ull), big_retry ? 1 : 0);
++        }
+         if (outImmOffset) *outImmOffset = immOff;
+         *outInfo = info;
+         return YES;
+@@ -4886,6 +4903,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+             }
+         }
+         const uint64_t slab_alloc_ns = nm_v2_uptime_ns() - slab_alloc_t0;
++        shader_slab_ns = slab_alloc_ns;
+         NMV2ShaderBinarySlab *fresh = [[NMV2ShaderBinarySlab alloc] init];
+         fresh->_backendBox = _backendBox;
+         fresh->_res = slabBo;
+@@ -4942,6 +4960,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+         return NO;
+     }
+ 
++    const uint64_t view_t0 = nm_v2_uptime_ns();
+     NmV2ResourceInfo viewInfo{};
+     const int32_t vrc = nm_v2_resource_create_view(
+         _dev, chosen->_res.token_id, chosen->_res.token_generation,
+@@ -4956,9 +4975,22 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+         if (outRc) *outRc = (vrc != NM_V2_OK) ? vrc : NM_V2_ERR_BACKEND;
+         return NO;
+     }
++    const uint64_t view_ns = nm_v2_uptime_ns() - view_t0;
++    const uint64_t write_t0 = nm_v2_uptime_ns();
+     populateBytes(viewInfo.cpu_ptr, allocBytes);
+     nm_v2_resource_mark_cpu_written(_dev, viewInfo.token_id, viewInfo.token_generation,
+                                     viewInfo.token_kind, viewInfo.token_flags);
++    const uint64_t write_ns = nm_v2_uptime_ns() - write_t0;
++    const uint64_t shader_total_ns = nm_v2_uptime_ns() - shader_t0;
++    if (shader_total_ns >= 2000000ull) {
++        os_log(nm_v2_os_log(),
++               "nmv2-shader-evt pid=%d big=0 bytes=%llu total_us=%llu slab_us=%llu view_us=%llu write_us=%llu",
++               (int)getpid(), (unsigned long long)allocBytes,
++               (unsigned long long)(shader_total_ns / 1000ull),
++               (unsigned long long)(shader_slab_ns / 1000ull),
++               (unsigned long long)(view_ns / 1000ull),
++               (unsigned long long)(write_ns / 1000ull));
++    }
+     _diagShaderSliceAllocs.fetch_add(1ULL, std::memory_order_relaxed);
+     if (outSlab) *outSlab = chosen;
+     if (outImmOffset) *outImmOffset = immOff;

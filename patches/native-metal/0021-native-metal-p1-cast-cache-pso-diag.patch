@@ -1,0 +1,385 @@
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1162,6 +1162,30 @@ private:
+         }
+     }
+ 
++    std::string air_type_desc(uint32_t tid, int depth = 0) const {
++        if (tid >= cur_mod_->types.size()) return "?";
++        const AirType &t = cur_mod_->types[tid];
++        switch (t.kind) {
++            case TypeKind::Void: return "void";
++            case TypeKind::Half: return "f16";
++            case TypeKind::BFloat16: return "bf16";
++            case TypeKind::Float: return "f32";
++            case TypeKind::Double: return "f64";
++            case TypeKind::Integer: return "i" + std::to_string(t.bit_width);
++            case TypeKind::Pointer: return "ptr" + std::to_string(t.addr_space);
++            case TypeKind::Vector:
++                if (depth < 3) return "v" + std::to_string(t.count) + "x" + air_type_desc(t.elem_type, depth + 1);
++                return "vec";
++            case TypeKind::Array:
++                if (depth < 3) return "a" + std::to_string(t.count) + "x" + air_type_desc(t.elem_type, depth + 1);
++                return "arr";
++            case TypeKind::Struct: return "struct#" + std::to_string(tid);
++            case TypeKind::Function: return "fn";
++            case TypeKind::Opaque: return "opaque";
++            default: return "k" + std::to_string((int)t.kind);
++        }
++    }
++
+     bool is_fp_type(uint32_t tid) const {
+         if (tid >= cur_mod_->types.size()) return false;
+         const AirType &t = cur_mod_->types[tid];
+@@ -2236,7 +2260,7 @@ private:
+                 return src;
+             }
+             AirVal dst;
+-            if (lower_cast_val(src, c.type_id, c.opcode, dst)) return dst;
++            if (lower_cast_val(src, c.type_id, c.opcode, dst, c.elems.empty() ? 0u : c.elems[0])) return dst;
+         }
+         if (c.kind == ValueKind::ConstExprGep && !c.elems.empty()) {
+             AirVal base = get_val(fn, empty_map_, c.elems[0]);
+@@ -3631,7 +3655,8 @@ private:
+                         ", is_null=" + std::to_string(ptr.is_null_or_dead_const ? 1 : 0) + ")");
+     }
+ 
+-    bool lower_cast_val(const AirVal &src, uint32_t dst_tid, uint32_t opcode, AirVal &out) {
++    bool lower_cast_val(const AirVal &src, uint32_t dst_tid, uint32_t opcode, AirVal &out,
++                        uint32_t src_val_id = 0u) {
+         out.type_id = dst_tid;
+         if (opcode == 0xFFFFu) { // Freeze / identity
+             out = src;
+@@ -3727,7 +3752,38 @@ private:
+                     if (sbs == 32 && dbs == 16) { out.ssa = nir_f2f16(&b_, s); return true; }
+                     if (sbs == 16 && dbs == 32) { out.ssa = nir_f2f32(&b_, s); return true; }
+                 }
+-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched bitcast width");
++                {
++                    const uint32_t air_src_tid = src.type_id;
++                    std::string detail = "mismatched bitcast width fn=" +
++                                         (cur_fn_ ? cur_fn_->name : std::string("<none>"));
++                    detail += " src=" + air_type_desc(air_src_tid) + "#" + std::to_string(air_src_tid);
++                    detail += " dst=" + air_type_desc(dst_tid) + "#" + std::to_string(dst_tid);
++                    detail += " nir_nc=" + std::to_string(s->num_components);
++                    detail += " nir_bs=" + std::to_string(sbs);
++                    detail += " dnc=" + std::to_string(dnc);
++                    detail += " dbs=" + std::to_string(dbs);
++                    if (src_val_id != 0u && cur_fn_) {
++                        const AirInst *defi = cur_fn_->get_inst(src_val_id);
++                        if (defi) {
++                            detail += " def=ik" + std::to_string((int)defi->kind);
++                            detail += " op" + std::to_string(defi->opcode);
++                            detail += " tid=" + air_type_desc(defi->type_id) + "#" +
++                                      std::to_string(defi->type_id);
++                            if (defi->kind == InstKind::Call) {
++                                const AirFunction *cf = cur_mod_->lookup_function(defi->callee_val_id);
++                                detail += " callee=" + (cf ? cf->name : std::string("<fnptr>"));
++                            }
++                        } else {
++                            const AirValueRef *svr = cur_mod_->lookup_value(cur_fn_, src_val_id);
++                            detail += " srcref=" + std::to_string(svr ? (int)svr->kind : -1);
++                            if (svr) {
++                                detail += " srctid=" + air_type_desc(svr->type_id) + "#" +
++                                          std::to_string(svr->type_id);
++                            }
++                        }
++                    }
++                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, detail);
++                }
+             default:
+                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM cast opcode " + std::to_string(opcode));
+         }
+@@ -6474,7 +6530,8 @@ private:
+             }
+             case InstKind::Cast: {
+                 AirVal sv = get_val(fn, vals, inst.operands[0]);
+-                if (!lower_cast_val(sv, inst.type_id, inst.opcode, res)) return false;
++                if (!lower_cast_val(sv, inst.type_id, inst.opcode, res,
++                                     inst.operands.empty() ? 0u : inst.operands[0])) return false;
+                 vals[inst.value_id] = std::move(res);
+                 return true;
+             }
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1488,6 +1488,16 @@ struct Record {
+     uint64_t ir3_codegen_ns;
+     uint64_t lookup_ns;
+     uint64_t store_ns;
++    uint64_t key_compute_ns;
++    uint64_t wr_load_ns;
++    uint64_t pack_load_ns;
++    uint64_t sys_load_ns;
++    uint64_t seed_load_ns;
++    uint64_t pso_pre_ns;
++    uint64_t pso_key_ns;
++    uint64_t pso_shader_ns;
++    uint64_t pso_desc_ns;
++    uint64_t pso_state_ns;
+     uint64_t key_lo;
+     uint64_t seq;
+     uint64_t thread;
+@@ -1613,7 +1623,7 @@ static void write_dump_file(const char *path, uint32_t count) {
+             (unsigned long long)(gPsoCompileNs.load(std::memory_order_relaxed) / 1000ull));
+     for (uint32_t i = 0; i < count; ++i) {
+         const Record &r = gDump[i];
+-        fprintf(fp, "#%llu t=%llu kind=%s src=%s res=%s total_us=%.1f compile_us=%.1f nir_us=%.1f ir3_us=%.1f lookup_us=%.1f store_us=%.1f key=%016llx tid=%llx name=%s\n",
++        fprintf(fp, "#%llu t=%llu kind=%s src=%s res=%s total_us=%.1f compile_us=%.1f nir_us=%.1f ir3_us=%.1f lookup_us=%.1f store_us=%.1f keyop_us=%.1f wrld_us=%.1f packld_us=%.1f sysld_us=%.1f seedld_us=%.1f psopre_us=%.1f psokey_us=%.1f shader_us=%.1f desc_us=%.1f state_us=%.1f key=%016llx tid=%llx name=%s\n",
+                 (unsigned long long)r.seq,
+                 (unsigned long long)(r.when_ns / 1000ull),
+                 kind_name(r.kind), source_name(r.source), result_name(r.result),
+@@ -1623,6 +1633,16 @@ static void write_dump_file(const char *path, uint32_t count) {
+                 (double)r.ir3_codegen_ns / 1000.0,
+                 (double)r.lookup_ns / 1000.0,
+                 (double)r.store_ns / 1000.0,
++                (double)r.key_compute_ns / 1000.0,
++                (double)r.wr_load_ns / 1000.0,
++                (double)r.pack_load_ns / 1000.0,
++                (double)r.sys_load_ns / 1000.0,
++                (double)r.seed_load_ns / 1000.0,
++                (double)r.pso_pre_ns / 1000.0,
++                (double)r.pso_key_ns / 1000.0,
++                (double)r.pso_shader_ns / 1000.0,
++                (double)r.pso_desc_ns / 1000.0,
++                (double)r.pso_state_ns / 1000.0,
+                 (unsigned long long)r.key_lo,
+                 (unsigned long long)r.thread,
+                 r.name);
+@@ -1709,6 +1729,17 @@ static void record_function(const Record &record) {
+                (unsigned long long)(record.compile_ns / 1000ull),
+                (unsigned long long)(record.store_ns / 1000ull));
+     }
++    if (record.source != kSourceMemory && record.lookup_ns >= 1000000ull) {
++        os_log(nm_v2_os_log(),
++               "nmv2-cache-evt pid=%d src=%{public}s fn=%{public}s total=%lluus key=%lluus wr=%lluus pack=%lluus sys=%lluus seed=%lluus",
++               (int)getpid(), source_name(record.source), record.name,
++               (unsigned long long)(record.lookup_ns / 1000ull),
++               (unsigned long long)(record.key_compute_ns / 1000ull),
++               (unsigned long long)(record.wr_load_ns / 1000ull),
++               (unsigned long long)(record.pack_load_ns / 1000ull),
++               (unsigned long long)(record.sys_load_ns / 1000ull),
++               (unsigned long long)(record.seed_load_ns / 1000ull));
++    }
+     maybe_dump();
+ }
+ 
+@@ -1737,9 +1768,14 @@ static void record_pso(const Record &record) {
+                (int)getpid(), kind_name(record.kind), result_name(record.result),
+                (unsigned long long)(record.total_ns / 1000ull), record.name);
+         os_log(nm_v2_os_log(),
+-               "nmv2-pso-evt2 fncompile=%lluus key=%016llx",
++               "nmv2-pso-evt2 fncompile=%lluus key=%016llx pre=%lluus keyop=%lluus shader=%lluus desc=%lluus state=%lluus",
+                (unsigned long long)(record.compile_ns / 1000ull),
+-               (unsigned long long)record.key_lo);
++               (unsigned long long)record.key_lo,
++               (unsigned long long)(record.pso_pre_ns / 1000ull),
++               (unsigned long long)(record.pso_key_ns / 1000ull),
++               (unsigned long long)(record.pso_shader_ns / 1000ull),
++               (unsigned long long)(record.pso_desc_ns / 1000ull),
++               (unsigned long long)(record.pso_state_ns / 1000ull));
+     }
+     maybe_dump();
+ }
+@@ -1752,6 +1788,11 @@ struct CompileScope {
+     uint64_t air_to_nir_ns;
+     uint64_t ir3_codegen_ns;
+     uint64_t store_ns;
++    uint64_t key_compute_ns;
++    uint64_t wr_load_ns;
++    uint64_t pack_load_ns;
++    uint64_t sys_load_ns;
++    uint64_t seed_load_ns;
+     uint64_t key_lo;
+     uint64_t thread;
+     uint8_t source;
+@@ -1760,7 +1801,8 @@ struct CompileScope {
+ 
+     explicit CompileScope(const char *fn_name)
+         : start_ns(uptime_ns()), lookup_ns(0), compile_ns(0), air_to_nir_ns(0), ir3_codegen_ns(0),
+-          store_ns(0), key_lo(0), thread((uint64_t)(uintptr_t)pthread_self()), source(kSourceNone),
++          store_ns(0), key_compute_ns(0), wr_load_ns(0), pack_load_ns(0), sys_load_ns(0), seed_load_ns(0),
++          key_lo(0), thread((uint64_t)(uintptr_t)pthread_self()), source(kSourceNone),
+           result(kFail) {
+         copy_name(name, fn_name);
+     }
+@@ -1769,6 +1811,13 @@ struct CompileScope {
+         air_to_nir_ns = air_to_nir;
+         ir3_codegen_ns = ir3_codegen;
+     }
++    void set_cache_breakdown(uint64_t key_ns, uint64_t wr_ns, uint64_t pack_ns, uint64_t sys_ns, uint64_t seed_ns) {
++        key_compute_ns = key_ns;
++        wr_load_ns = wr_ns;
++        pack_load_ns = pack_ns;
++        sys_load_ns = sys_ns;
++        seed_load_ns = seed_ns;
++    }
+     void set_key(const uint8_t *bytes, uint32_t count) {
+         uint64_t value = 0;
+         for (uint32_t i = 0; i < 8u && i < count; ++i) value |= (uint64_t)bytes[i] << (i * 8u);
+@@ -1783,6 +1832,11 @@ struct CompileScope {
+         r.ir3_codegen_ns = ir3_codegen_ns;
+         r.lookup_ns = lookup_ns;
+         r.store_ns = store_ns;
++        r.key_compute_ns = key_compute_ns;
++        r.wr_load_ns = wr_load_ns;
++        r.pack_load_ns = pack_load_ns;
++        r.sys_load_ns = sys_load_ns;
++        r.seed_load_ns = seed_load_ns;
+         r.key_lo = key_lo;
+         r.seq = gNextSeq.fetch_add(1, std::memory_order_relaxed);
+         r.thread = thread;
+@@ -1800,6 +1854,11 @@ struct CompileScope {
+ struct PsoScope {
+     uint64_t start_ns;
+     uint64_t compile_ns;
++    uint64_t pso_pre_ns;
++    uint64_t pso_key_ns;
++    uint64_t pso_shader_ns;
++    uint64_t pso_desc_ns;
++    uint64_t pso_state_ns;
+     uint64_t key_lo;
+     uint64_t thread;
+     uint8_t kind;
+@@ -1807,12 +1866,18 @@ struct PsoScope {
+     char name[40];
+ 
+     PsoScope(uint8_t pso_kind, const char *pso_name)
+-        : start_ns(uptime_ns()), compile_ns(0), key_lo(0),
++        : start_ns(uptime_ns()), compile_ns(0), pso_pre_ns(0), pso_key_ns(0), pso_shader_ns(0),
++          pso_desc_ns(0), pso_state_ns(0), key_lo(0),
+           thread((uint64_t)(uintptr_t)pthread_self()), kind(pso_kind), result(kFail) {
+         copy_name(name, pso_name);
+     }
+     void set_name(const char *pso_name) { copy_name(name, pso_name); }
+     void add_compile_ns(uint64_t ns) { compile_ns += ns; }
++    void set_pso_pre_ns(uint64_t v) { pso_pre_ns = v; }
++    void set_pso_key_ns(uint64_t v) { pso_key_ns = v; }
++    void set_pso_shader_ns(uint64_t v) { pso_shader_ns = v; }
++    void set_pso_desc_ns(uint64_t v) { pso_desc_ns = v; }
++    void set_pso_state_ns(uint64_t v) { pso_state_ns = v; }
+     void set_key(const uint8_t digest[16]) {
+         uint64_t value = 0;
+         for (uint32_t i = 0; i < 8u; ++i) value |= (uint64_t)digest[i] << (i * 8u);
+@@ -1825,6 +1890,11 @@ struct PsoScope {
+         r.when_ns = uptime_ns();
+         r.total_ns = r.when_ns >= start_ns ? r.when_ns - start_ns : 0;
+         r.compile_ns = compile_ns;
++        r.pso_pre_ns = pso_pre_ns;
++        r.pso_key_ns = pso_key_ns;
++        r.pso_shader_ns = pso_shader_ns;
++        r.pso_desc_ns = pso_desc_ns;
++        r.pso_state_ns = pso_state_ns;
+         r.key_lo = key_lo;
+         r.seq = gNextSeq.fetch_add(1, std::memory_order_relaxed);
+         r.thread = thread;
+@@ -16684,21 +16754,27 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         bool cacheHit = false;
+         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+         const uint64_t diag_lookup_start = nm_v2_uptime_ns();
++        uint64_t diag_key_ns = 0, diag_wr_ns = 0, diag_pack_ns = 0, diag_sys_ns = 0, diag_seed_ns = 0;
+         if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {
++            const uint64_t diag_key_start = nm_v2_uptime_ns();
+             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                 haveKey = true;
+                 cdiag.set_key(cacheKey.bytes, (uint32_t)sizeof(cacheKey.bytes));
+             }
++            diag_key_ns = nm_v2_uptime_ns() - diag_key_start;
+         }
+         if (haveKey && cacheDir) {
++            const uint64_t diag_t = nm_v2_uptime_ns();
+             if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                 ast = NM_AIR_OK;
+                 cacheHit = true;
+                 sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
+                 cdiag.set_source(nmv2_cdiag::kSourceWritable);
+             }
++            diag_wr_ns = nm_v2_uptime_ns() - diag_t;
+         }
+         if (!cacheHit && haveKey && seedPack) {
++            const uint64_t diag_t = nm_v2_uptime_ns();
+             if (nm_air_cache_load_pack_ex(seedPack, cacheChipId, &cacheKey,
+                                           seedPackAllowMmap ? 1 : 0, &compiled) == NM_AIR_CACHE_HIT) {
+                 ast = NM_AIR_OK;
+@@ -16706,16 +16782,20 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 sAirCachePackHits.fetch_add(1u, std::memory_order_relaxed);
+                 cdiag.set_source(nmv2_cdiag::kSourcePack);
+             }
++            diag_pack_ns = nm_v2_uptime_ns() - diag_t;
+         }
+         if (!cacheHit && haveKey && sysCacheDir && (!cacheDir || strcmp(sysCacheDir, cacheDir) != 0)) {
++            const uint64_t diag_t = nm_v2_uptime_ns();
+             if (nm_air_cache_load(sysCacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                 ast = NM_AIR_OK;
+                 cacheHit = true;
+                 sAirCacheSysHits.fetch_add(1u, std::memory_order_relaxed);
+                 cdiag.set_source(nmv2_cdiag::kSourceSystem);
+             }
++            diag_sys_ns = nm_v2_uptime_ns() - diag_t;
+         }
+         if (!cacheHit && haveKey && seedDir && (!cacheDir || strcmp(seedDir, cacheDir) != 0)) {
++            const uint64_t diag_t = nm_v2_uptime_ns();
+             if (nm_air_cache_load(seedDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                 ast = NM_AIR_OK;
+                 cacheHit = true;
+@@ -16733,6 +16813,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                     }
+                 }
+             }
++            diag_seed_ns = nm_v2_uptime_ns() - diag_t;
+         }
+         if (!cacheHit) {
+             sAirCacheColdMisses.fetch_add(1u, std::memory_order_relaxed);
+@@ -16751,6 +16832,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             }
+         }
+         cdiag.lookup_ns = nm_v2_uptime_ns() - diag_lookup_start;
++        cdiag.set_cache_breakdown(diag_key_ns, diag_wr_ns, diag_pack_ns, diag_sys_ns, diag_seed_ns);
+ 
+         if (!cacheHit) {
+             const char *cacheOnlyEnv = getenv("NATIVE_METAL_AIR_CACHE_ONLY");
+@@ -36479,6 +36561,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     const uint32_t alphaOp = mrtExt.mrts[0].alpha_blend_op;
+ 
+     // 10-dimensional PipelineCacheKey (Contract 7 rejects unresolved linked functions).
++    pso_diag.set_pso_pre_ns(nm_v2_uptime_ns() - pso_diag.start_ns);
++    const uint64_t diag_pso_key_start = nm_v2_uptime_ns();
+     uint8_t combinedShaderHash[32]{};
+     {
+         CC_SHA256_CTX ctx;
+@@ -36665,7 +36749,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+             return (id<MTLRenderPipelineState>)cached;
+         }
+     }
++    pso_diag.set_pso_key_ns(nm_v2_uptime_ns() - diag_pso_key_start);
+ 
++    const uint64_t diag_pso_shader_start = nm_v2_uptime_ns();
+     const uint64_t vsBytes = (uint64_t)vsFn->_ir3Bytecode.length;
+     const uint64_t vsImmBytes = (uint64_t)vsFn->_immWordsData.length;
+     NMV2ShaderBinarySlab *vsShaderSlab = nil;
+@@ -36720,6 +36806,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         return nil;
+     }
+ 
++    pso_diag.set_pso_shader_ns(nm_v2_uptime_ns() - diag_pso_shader_start);
++    const uint64_t diag_pso_desc_start = nm_v2_uptime_ns();
++
+     NmV2RenderPipelineDesc tpl{};
+     tpl.vs_token_id = vsInfo.token_id;
+     tpl.vs_token_generation = vsInfo.token_generation;
+@@ -37050,6 +37139,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     }
+     pso->_label = [descriptor.label copy];
+ 
++    pso_diag.set_pso_desc_ns(nm_v2_uptime_ns() - diag_pso_desc_start);
++    const uint64_t diag_pso_state_start = nm_v2_uptime_ns();
+     // nm04a Pillar 2: Pre-compile immutable A740 PSO state into a deduplicated `CP_SET_DRAW_STATE`
+     // group 0 segment (kill switch: NM_DISABLE_SDS=1). Falls back cleanly to inline emit if skipped.
+     static BOOL sDisableSds = NO;
+@@ -37080,6 +37171,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+             }
+         }
+     }
++    pso_diag.set_pso_state_ns(nm_v2_uptime_ns() - diag_pso_state_start);
+     __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+     NMV2_LOCK(st) {
+         if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {

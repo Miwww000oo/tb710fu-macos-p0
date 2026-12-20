@@ -1,0 +1,203 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2423,7 +2423,7 @@ static constexpr uint64_t kNMV2OwnedPoolMaxSingleBytes = 16ULL * 1024ULL * 1024U
+ [[maybe_unused]] static constexpr uint64_t kNMV2OwnedPoolMaxTotalBytes = 128ULL * 1024ULL * 1024ULL;
+ static constexpr size_t kNMV2OwnedPoolMaxCount = 512u;
+ static constexpr size_t kNMV2OwnedPoolMaxPending = 128u;
+-static constexpr uint64_t kNMV2OwnedPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
++static constexpr uint64_t kNMV2OwnedPoolIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
+ static inline BOOL nm_v2_is_window_server_proc(void) {
+     static BOOL sIsWs = NO;
+     static dispatch_once_t sOnce;
+@@ -2448,7 +2448,7 @@ static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
+     return (kNMV2OwnedTexPoolMaxSingleBytes < maxPool) ? kNMV2OwnedTexPoolMaxSingleBytes : maxPool;
+ }
+ static constexpr size_t kNMV2OwnedTexPoolMaxCount = 64u;
+-static constexpr uint64_t kNMV2OwnedTexPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
++static constexpr uint64_t kNMV2OwnedTexPoolIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
+ static constexpr uint64_t kNMV2VolatileIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
+ 
+ struct NMV2PooledOwnedBo {
+@@ -2697,6 +2697,7 @@ struct NMV2CmdPhysAccess {
+ // ============================================================================
+ // Device Backing State (retained via associated object on dynamic _MTLDevice)
+ // ============================================================================
++@class NMV2Function;
+ @interface NMV2DeviceState : NSObject {
+ @public
+     NMV2Lock _lock;
+@@ -2707,6 +2708,7 @@ struct NMV2CmdPhysAccess {
+     io_connect_t _glSurfaceConnect;
+     id _acceleratorService;
+     __weak id _deviceWrapper;
++    NMV2Function *_emptyDepthFsFunction; // P6: shared stub FS for depth/stencil-only render PSOs
+     NmV2Device *_dev;
+     NmV2DeviceInfo _devInfo;
+     uint64_t _registryID;
+@@ -3037,16 +3039,16 @@ struct NMV2CmdPhysAccess {
+ static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 4ULL * 1024ULL * 1024ULL;
+ static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
+ static constexpr size_t kNMV2PendingSharedTransientMax = 64u;
+-static constexpr uint64_t kNMV2TransientPoolMaxTotalBytesWs = 16ULL * 1024ULL * 1024ULL;
++static constexpr uint64_t kNMV2TransientPoolMaxTotalBytesWs = 64ULL * 1024ULL * 1024ULL;
+ static constexpr uint64_t kNMV2TransientPoolMaxTotalBytesClient = 32ULL * 1024ULL * 1024ULL;
+-static constexpr uint64_t kNMV2TransientPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
+-static constexpr uint64_t kNMV2DataArenaChunkBytesWs = 512ULL * 1024ULL;
++static constexpr uint64_t kNMV2TransientPoolIdleTtlNs = 10ULL * 1000ULL * 1000ULL * 1000ULL;
++static constexpr uint64_t kNMV2DataArenaChunkBytesWs = 2048ULL * 1024ULL;
+ static constexpr uint64_t kNMV2DataArenaChunkBytesClient = 1024ULL * 1024ULL;
+ // MTLBufferLayoutStrideDynamic / MTLAttributeStrideStatic (NSUIntegerMax); spelled out so older SDKs build.
+ static constexpr NSUInteger kNMV2BufferLayoutStrideDynamic = ~(NSUInteger)0;
+ // A6XX/A7XX VFD_VERTEX_BUFFER[i].STRIDE is 12 bits.
+ static constexpr NSUInteger kNMV2MaxVertexStride = 4095u;
+-static constexpr uint64_t kNMV2DescArenaChunkBytesWs = 1024ULL * 1024ULL;
++static constexpr uint64_t kNMV2DescArenaChunkBytesWs = 4096ULL * 1024ULL;
+ static constexpr uint64_t kNMV2DescArenaChunkBytesClient = 1024ULL * 1024ULL;
+ static inline uint64_t nm_v2_transient_pool_max_bytes(void) {
+     return nm_v2_is_window_server_proc() ? kNMV2TransientPoolMaxTotalBytesWs : kNMV2TransientPoolMaxTotalBytesClient;
+@@ -8353,6 +8355,7 @@ nmv2_ios_root_unlocked:
+     _idleIoSurfaceLru = nil;
+     _pendingDestroyIoSurfaceRoots = nil;
+     _ioSurfaceRootCond = nil;
++    _emptyDepthFsFunction = nil;
+     _ioSurfaceMaintQueue = nil;
+     _ioSurfaceTimerLock = nil;
+     _pipelineCache = nil;
+@@ -36419,7 +36422,20 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         // (e.g., RenderBox / IconRendering stencil-mask-only passes with colorAttachments[0] bound
+         // and writeMask == None, or depth/stencil-only prepasses). Color writes and blending are
+         // disabled below whenever synthesizedEmptyDepthFs == YES.
+-        fsFn = nm_v2_make_empty_depth_only_fs((id<MTLDevice>)self);
++        NMV2Function *emptyFs = nil;
++        NMV2_LOCK(st) {
++            emptyFs = st->_emptyDepthFsFunction;
++        }
++        if (!emptyFs) {
++            NMV2Function *newEmptyFs = nm_v2_make_empty_depth_only_fs((id<MTLDevice>)self);
++            NMV2_LOCK(st) {
++                if (!st->_emptyDepthFsFunction) {
++                    st->_emptyDepthFsFunction = newEmptyFs;
++                }
++                emptyFs = st->_emptyDepthFsFunction;
++            }
++        }
++        fsFn = emptyFs;
+         synthesizedEmptyDepthFs = YES;
+     } else if (![descriptor.fragmentFunction isKindOfClass:[NMV2Function class]]) {
+         nm_v2_diag_logf("newRenderPipelineState -> nil (foreign fs class=%s vs=%s)",
+@@ -37309,11 +37325,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     if (!sDisableSds) {
+         uint32_t sdsWords[512];
+         uint32_t sdsWritten = 0u;
+-        if (nm_v2_compile_pso_draw_state(
++        if (nm_v2_compile_pso_draw_state_with_va(
+                 st->_dev, &pso->_descTemplate,
+                 pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
+                 pso->_hasLinkageExt ? &pso->_linkageExt : nullptr,
+                 pso->_hasExt2 ? &pso->_ext2 : nullptr,
++                vsInfo.gpu_va, fsInfo.gpu_va,
+                 sdsWords, (uint32_t)(sizeof(sdsWords) / sizeof(sdsWords[0])),
+                 &sdsWritten) == NM_V2_OK &&
+             sdsWritten > 0u) {
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -899,6 +899,16 @@ int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev,
+                                      uint32_t *out_dwords,
+                                      uint32_t max_dwords,
+                                      uint32_t *out_written_dwords);
++int32_t nm_v2_compile_pso_draw_state_with_va(NmV2Device *dev,
++                                             const NmV2RenderPipelineDesc *desc,
++                                             const NmV2RenderPipelineMrtExt *mrt_ext,
++                                             const NmV2RenderPipelineLinkageExt *linkage_ext,
++                                             const NmV2RenderPipelineExt2 *ext2,
++                                             uint64_t vs_shader_va,
++                                             uint64_t fs_shader_va,
++                                             uint32_t *out_dwords,
++                                             uint32_t max_dwords,
++                                             uint32_t *out_written_dwords);
+ enum {
+     NM_V2_COMPUTE_BUNDLE_BINDLESS   = 1u << 0,
+     NM_V2_COMPUTE_BUNDLE_CONSTS_UBO = 1u << 1,
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2859,6 +2859,80 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++#[allow(clippy::too_many_arguments)]
++pub extern "C" fn nm_v2_compile_pso_draw_state_with_va(
++    dev: *mut NmV2Device,
++    desc: *const NmV2RenderPipelineDesc,
++    mrt_ext: *const NmV2RenderPipelineMrtExt,
++    linkage_ext: *const NmV2RenderPipelineLinkageExt,
++    ext2: *const NmV2RenderPipelineExt2,
++    vs_shader_va: u64,
++    fs_shader_va: u64,
++    out_dwords: *mut u32,
++    max_dwords: u32,
++    out_written_dwords: *mut u32,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null()
++            || desc.is_null()
++            || out_dwords.is_null()
++            || max_dwords == 0
++            || out_written_dwords.is_null()
++            || vs_shader_va == 0
++            || fs_shader_va == 0
++        {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        unsafe {
++            *out_written_dwords = 0;
++        }
++        let (pso, ext, link, ext2_opt, _ext2_bos) = match build_render_pipeline_args(
++            desc, mrt_ext, linkage_ext, ext2, 0, 0, 0, 0, 0, 0, 0, 0,
++        ) {
++            Ok(v) => v,
++            Err(rc) => return rc,
++        };
++        let pso_pl = pso.to_payload(vs_shader_va, fs_shader_va);
++        let mrt_pl = ext.map(|e| e.to_payload());
++
++        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        {
++            let st = unsafe {
++                nm_pm4_a740_compile_pso_draw_state(
++                    &pso_pl,
++                    mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
++                    link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
++                    ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
++                    out_dwords,
++                    max_dwords,
++                    out_written_dwords,
++                )
++            };
++            if st == 0 {
++                NM_V2_OK
++            } else {
++                NM_V2_ERR_EMIT
++            }
++        }
++        #[cfg(not(all(target_os = "macos", not(test), not(feature = "host-mock"))))]
++        {
++            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
++            if max_dwords < 4 {
++                return NM_V2_ERR_INVALID_ARG;
++            }
++            unsafe {
++                *out_dwords.add(0) = 0x7010_0001;
++                *out_dwords.add(1) = vs_shader_va as u32;
++                *out_dwords.add(2) = fs_shader_va as u32;
++                *out_dwords.add(3) = 0x0000_A740;
++                *out_written_dwords = 4;
++            }
++            NM_V2_OK
++        }
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_resource_reset_ubwc_flags(
+     dev: *mut NmV2Device,

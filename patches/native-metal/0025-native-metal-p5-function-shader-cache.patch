@@ -1,0 +1,317 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -9472,6 +9472,13 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
+     NSArray *_airStageInputAttributes;
+     NSData *_ir3Bytecode;  // Must be non-empty compiled A740 IR3 before PSO creation (Contract 7)
+     NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
++    // P5: immutable IR3 shader binary slice + view cached per function and shared across PSOs.
++    NMV2ShaderBinarySlab *_shaderBinarySlab;
++    NmV2ResourceInfo _shaderBinaryRes;
++    uint64_t _shaderBinaryImmOffset;
++    NSData *_shaderBinaryIR3;
++    NSData *_shaderBinaryImm;
++    BOOL _shaderBinaryOK;
+     uint32_t _immConstOffsetVec4;
+     int32_t _constsUboIdx;
+     uint32_t _constantDataOffset;
+@@ -9567,6 +9574,14 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
+ - (NSArray<NMV2Argument *> *)_airReflectionArguments;
+ @end
+ 
++@interface NMV2Function (NMV2ShaderBinaryCache)
++- (BOOL)_obtainShaderBinaryWithState:(NMV2DeviceState *)st
++                             outSlab:(NMV2ShaderBinarySlab *__autoreleasing *)outSlab
++                             outInfo:(NmV2ResourceInfo *)outInfo
++                        outImmOffset:(uint64_t *)outImmOffset
++                                outRc:(int32_t *)outRc;
++@end
++
+ @interface NMV2FunctionHandle : NMV2Object <MTLFunctionHandle> {
+ @public
+     __weak id<MTLDevice> _device;
+@@ -9682,6 +9697,7 @@ struct NMV2ArgBufTable {
+     NMV2Function *_function;
+     NSArray<NMV2Function *> *_linkedFunctions;
+     NmV2ResourceInfo _shaderRes;
++    BOOL _shaderResFunctionOwned; // P5: view is owned by the function cache, not this PSO
+     NMV2ShaderBinarySlab *_shaderSlab; // nm03 P0-3: retains parent shader binary slab
+     NMV2TransientBO *_pvtmemBO;
+     uint32_t _pvtmemSizePerItem;
+@@ -9749,6 +9765,8 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
+     NSArray<NMV2Function *> *_fragmentLinkedFunctions;
+     NmV2ResourceInfo _vsRes;
+     NmV2ResourceInfo _fsRes;
++    BOOL _vsResFunctionOwned; // P5: view is owned by the function cache, not this PSO
++    BOOL _fsResFunctionOwned; // P5: view is owned by the function cache, not this PSO
+     NMV2ShaderBinarySlab *_vsShaderSlab; // nm03 P0-3: retains parent VS shader slab
+     NMV2ShaderBinarySlab *_fsShaderSlab; // nm03 P0-3: retains parent FS shader slab
+     NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+@@ -17962,6 +17980,18 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src);
+ - (id)debugInstrumentationData { return nil; }
+ - (const void *)bitCodeHash { return _bitCodeHash; }
+ - (void)dealloc {
++    if (_shaderBinaryRes.token_id != 0) {
++        NMV2DeviceState *st = _device ? nm_v2_state(_device) : nil;
++        NmV2Device *dev = st ? st->_dev : nullptr;
++        if (dev) {
++            nm_v2_resource_destroy(dev, _shaderBinaryRes.token_id, _shaderBinaryRes.token_generation,
++                                   _shaderBinaryRes.token_kind, _shaderBinaryRes.token_flags);
++        }
++        _shaderBinaryRes.token_id = 0;
++    }
++    _shaderBinarySlab = nil;
++    _shaderBinaryIR3 = nil;
++    _shaderBinaryImm = nil;
+ #if NM_V2_HAS_AIR_COMPILER
+     if (_hasAirCompiled && !_airCompiledOwner) {
+         nm_air_shader_free(&_airCompiled);
+@@ -18044,6 +18074,86 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src);
+ }
+ @end
+ 
++@implementation NMV2Function (NMV2ShaderBinaryCache)
++- (BOOL)_obtainShaderBinaryWithState:(NMV2DeviceState *)st
++                             outSlab:(NMV2ShaderBinarySlab *__autoreleasing *)outSlab
++                             outInfo:(NmV2ResourceInfo *)outInfo
++                        outImmOffset:(uint64_t *)outImmOffset
++                                outRc:(int32_t *)outRc {
++    if (outSlab) *outSlab = nil;
++    if (outInfo) *outInfo = NmV2ResourceInfo{};
++    if (outImmOffset) *outImmOffset = 0ULL;
++    if (outRc) *outRc = NM_V2_OK;
++    if (!st || !st->_dev) {
++        if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
++        return NO;
++    }
++    NMV2_LOCK(self) {
++        if (self->_shaderBinaryOK && self->_shaderBinaryRes.token_id != 0) {
++            if (outSlab) *outSlab = self->_shaderBinarySlab;
++            if (outInfo) *outInfo = self->_shaderBinaryRes;
++            if (outImmOffset) *outImmOffset = self->_shaderBinaryImmOffset;
++            return YES;
++        }
++    }
++    NSData *ir3 = nil;
++    NSData *imm = nil;
++    NMV2_LOCK(self) {
++        ir3 = self->_ir3Bytecode;
++        imm = self->_immWordsData;
++    }
++    if (ir3.length == 0) {
++        if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
++        return NO;
++    }
++    const uint64_t codeBytes = (uint64_t)ir3.length;
++    const uint64_t immBytes = (uint64_t)imm.length;
++    NMV2ShaderBinarySlab *newSlab = nil;
++    NmV2ResourceInfo newInfo{};
++    uint64_t newImmOff = 0ULL;
++    int32_t newRc = NM_V2_OK;
++    if (![st _allocShaderBinaryBytes:codeBytes
++                               bytes:ir3.bytes
++                            immBytes:immBytes
++                              immSrc:(immBytes > 0ULL ? imm.bytes : nullptr)
++                             outSlab:&newSlab
++                             outInfo:&newInfo
++                        outImmOffset:&newImmOff
++                               outRc:&newRc]) {
++        if (outRc) *outRc = newRc;
++        return NO;
++    }
++    BOOL installed = NO;
++    NMV2_LOCK(self) {
++        if (self->_shaderBinaryOK && self->_shaderBinaryRes.token_id != 0) {
++            // Another thread published first; return the cached entry and discard ours below.
++            if (outSlab) *outSlab = self->_shaderBinarySlab;
++            if (outInfo) *outInfo = self->_shaderBinaryRes;
++            if (outImmOffset) *outImmOffset = self->_shaderBinaryImmOffset;
++        } else {
++            self->_shaderBinarySlab = newSlab;
++            self->_shaderBinaryRes = newInfo;
++            self->_shaderBinaryImmOffset = newImmOff;
++            self->_shaderBinaryIR3 = ir3;
++            self->_shaderBinaryImm = imm;
++            self->_shaderBinaryOK = YES;
++            if (outSlab) *outSlab = newSlab;
++            if (outInfo) *outInfo = newInfo;
++            if (outImmOffset) *outImmOffset = newImmOff;
++            installed = YES;
++        }
++    }
++    if (!installed) {
++        NmV2Device *dev = st->_dev;
++        if (dev && newInfo.token_id != 0) {
++            nm_v2_resource_destroy(dev, newInfo.token_id, newInfo.token_generation,
++                                   newInfo.token_kind, newInfo.token_flags);
++        }
++    }
++    return YES;
++}
++@end
++
+ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
+                                           uint64_t &outSize,
+                                           uint64_t &outAlign,
+@@ -18953,7 +19063,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
+ - (NSInteger)shaderValidationState { return 0; }
+ - (NSInteger)textureWriteRoundingMode { return 0; }
+ - (NSUInteger)allocatedSize { return (NSUInteger)_shaderRes.size_bytes; }
+-- (uint64_t)uniqueIdentifier { return _shaderRes.token_id ? _shaderRes.token_id : _globalTraceObjectID; }
++- (uint64_t)uniqueIdentifier { return _shaderResFunctionOwned ? _globalTraceObjectID : (_shaderRes.token_id ? _shaderRes.token_id : _globalTraceObjectID); }
+ - (uint64_t)gpuHandle { return _shaderRes.gpu_va; }
+ - (uint64_t)gpuAddress { return _shaderRes.gpu_va; }
+ - (MTLResourceID)gpuResourceID { return MTLResourceID{_shaderRes.gpu_va}; }
+@@ -19076,8 +19186,10 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
+ - (void)dealloc {
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (dev && _shaderRes.token_id != 0) {
+-        nm_v2_resource_destroy(dev, _shaderRes.token_id, _shaderRes.token_generation,
+-                               _shaderRes.token_kind, _shaderRes.token_flags);
++        if (!_shaderResFunctionOwned) {
++            nm_v2_resource_destroy(dev, _shaderRes.token_id, _shaderRes.token_generation,
++                                   _shaderRes.token_kind, _shaderRes.token_flags);
++        }
+         _shaderRes.token_id = 0;
+     }
+     _shaderSlab = nil;
+@@ -19123,7 +19235,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
+ - (NSInteger)shaderValidationState { return 0; }
+ - (NSInteger)textureWriteRoundingMode { return 0; }
+ - (NSUInteger)allocatedSize { return (NSUInteger)(_vsRes.size_bytes + _fsRes.size_bytes); }
+-- (uint64_t)uniqueIdentifier { return _vsRes.token_id ? _vsRes.token_id : _globalTraceObjectID; }
++- (uint64_t)uniqueIdentifier { return _vsResFunctionOwned ? _globalTraceObjectID : (_vsRes.token_id ? _vsRes.token_id : _globalTraceObjectID); }
+ - (uint64_t)gpuHandle { return _vsRes.gpu_va; }
+ - (uint64_t)gpuAddress { return _vsRes.gpu_va; }
+ - (MTLResourceID)gpuResourceID { return MTLResourceID{_vsRes.gpu_va}; }
+@@ -19189,13 +19301,17 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (dev) {
+         if (_vsRes.token_id != 0) {
+-            nm_v2_resource_destroy(dev, _vsRes.token_id, _vsRes.token_generation,
+-                                   _vsRes.token_kind, _vsRes.token_flags);
++            if (!_vsResFunctionOwned) {
++                nm_v2_resource_destroy(dev, _vsRes.token_id, _vsRes.token_generation,
++                                       _vsRes.token_kind, _vsRes.token_flags);
++            }
+             _vsRes.token_id = 0;
+         }
+         if (_fsRes.token_id != 0) {
+-            nm_v2_resource_destroy(dev, _fsRes.token_id, _fsRes.token_generation,
+-                                   _fsRes.token_kind, _fsRes.token_flags);
++            if (!_fsResFunctionOwned) {
++                nm_v2_resource_destroy(dev, _fsRes.token_id, _fsRes.token_generation,
++                                       _fsRes.token_kind, _fsRes.token_flags);
++            }
+             _fsRes.token_id = 0;
+         }
+     }
+@@ -36076,14 +36192,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     NmV2ResourceInfo shaderInfo{};
+     uint64_t csImmOffset = 0ULL;
+     int32_t csAllocRc = NM_V2_OK;
+-    if (![st _allocShaderBinaryBytes:codeBytes
+-                               bytes:fn->_ir3Bytecode.bytes
+-                            immBytes:csImmBytes
+-                              immSrc:fn->_immWordsData.bytes
+-                             outSlab:&shaderSlab
+-                             outInfo:&shaderInfo
+-                        outImmOffset:&csImmOffset
+-                               outRc:&csAllocRc]) {
++    if (![fn _obtainShaderBinaryWithState:st
++                                  outSlab:&shaderSlab
++                                  outInfo:&shaderInfo
++                             outImmOffset:&csImmOffset
++                                     outRc:&csAllocRc]) {
+         if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate shader binary BO");
+         return nil;
+     }
+@@ -36098,6 +36211,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     pso->_function = fn;
+     pso->_linkedFunctions = [resolvedLinked copy];
+     pso->_shaderRes = shaderInfo;
++    pso->_shaderResFunctionOwned = YES;
+     pso->_shaderSlab = shaderSlab;
+     pso->_pvtmemBO = pvtBO;
+     pso->_pvtmemSizePerItem = pvtPerItem;
+@@ -36813,14 +36927,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     NmV2ResourceInfo vsInfo{};
+     uint64_t vsImmOffset = 0ULL;
+     int32_t vsAllocRc = NM_V2_OK;
+-    if (![st _allocShaderBinaryBytes:vsBytes
+-                               bytes:vsFn->_ir3Bytecode.bytes
+-                            immBytes:vsImmBytes
+-                              immSrc:vsFn->_immWordsData.bytes
+-                             outSlab:&vsShaderSlab
+-                             outInfo:&vsInfo
+-                        outImmOffset:&vsImmOffset
+-                               outRc:&vsAllocRc]) {
++    if (![vsFn _obtainShaderBinaryWithState:st
++                                    outSlab:&vsShaderSlab
++                                    outInfo:&vsInfo
++                               outImmOffset:&vsImmOffset
++                                       outRc:&vsAllocRc]) {
+         char devErr[256]{};
+         nm_v2_fetch_dev_err(st->_dev, devErr, sizeof(devErr));
+         nm_v2_oslog_err("newRenderPSO: failed to allocate vertex shader BO (rc=%d bytes=%llu err=%s)",
+@@ -36839,20 +36950,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     NmV2ResourceInfo fsInfo{};
+     uint64_t fsImmOffset = 0ULL;
+     int32_t fsAllocRc = NM_V2_OK;
+-    if (![st _allocShaderBinaryBytes:fsBytes
+-                               bytes:fsFn->_ir3Bytecode.bytes
+-                            immBytes:fsImmBytes
+-                              immSrc:fsFn->_immWordsData.bytes
+-                             outSlab:&fsShaderSlab
+-                             outInfo:&fsInfo
+-                        outImmOffset:&fsImmOffset
+-                               outRc:&fsAllocRc]) {
++    if (![fsFn _obtainShaderBinaryWithState:st
++                                    outSlab:&fsShaderSlab
++                                    outInfo:&fsInfo
++                               outImmOffset:&fsImmOffset
++                                       outRc:&fsAllocRc]) {
+         char devErr[256]{};
+         nm_v2_fetch_dev_err(st->_dev, devErr, sizeof(devErr));
+         nm_v2_oslog_err("newRenderPSO: failed to allocate fragment shader BO (rc=%d bytes=%llu err=%s)",
+                         fsAllocRc, (unsigned long long)fsBytes, devErr);
+-        nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation,
+-                               vsInfo.token_kind, vsInfo.token_flags);
+         if (error) {
+             *error = nm_make_error(NM_V2_ERR_BACKEND,
+                                    [NSString stringWithFormat:@"failed to allocate fragment shader BO (rc=%d %s)",
+@@ -36920,8 +37026,6 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         uint64_t totalBo = 0ULL;
+         if (!nm_v2_compute_a740_pvtmem_layout(vsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
+             !(vsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:vsFn->_pvtmemPerWave])) {
+-            nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
+-            nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
+             if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate VS PVT_MEM scratch BO");
+             return nil;
+         }
+@@ -36935,8 +37039,6 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         uint64_t totalBo = 0ULL;
+         if (!nm_v2_compute_a740_pvtmem_layout(fsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
+             !(fsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:fsFn->_pvtmemPerWave])) {
+-            nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
+-            nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
+             if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate FS PVT_MEM scratch BO");
+             return nil;
+         }
+@@ -36970,8 +37072,6 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+             // D1-P0.1: NEVER silently fall back to broken legacy 4-slot linkage when AIR VS-FS link fails!
+             nm_v2_diag_logf("nm_air_link_vs_fs FAILED status=%d vs=%s fs=%s",
+                             (int)linkSt, vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
+-            nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
+-            nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
+             if (error) {
+                 *error = nm_make_error(
+                     NM_V2_ERR_UNSUPPORTED,
+@@ -37060,6 +37160,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     pso->_fragmentLinkedFunctions = [fsResolvedLinked copy];
+     pso->_vsRes = vsInfo;
+     pso->_fsRes = fsInfo;
++    pso->_vsResFunctionOwned = YES;
++    pso->_fsResFunctionOwned = YES;
+     pso->_vsShaderSlab = vsShaderSlab;
+     pso->_fsShaderSlab = fsShaderSlab;
+     pso->_vsPvtMemBO = vsPvtBO;

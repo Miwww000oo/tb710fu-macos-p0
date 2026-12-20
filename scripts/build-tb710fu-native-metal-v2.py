@@ -62,6 +62,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0022-native-metal-p2-fp16bitcast-cachefast-slabs.patch",
     "patches/native-metal/0023-native-metal-p3-bigshader-slab-diag.patch",
     "patches/native-metal/0024-native-metal-p4-rust-lock-diag.patch",
+    "patches/native-metal/0025-native-metal-p5-function-shader-cache.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

@@ -1,5 +1,3 @@
-diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
-index c03022f..7003aff 100644
 --- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 +++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 @@ -590,6 +590,12 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
@@ -15,8 +13,6 @@ index c03022f..7003aff 100644
  /* Pure-C A740 VS -> VPC -> FS linkage helper matching Mesa ir3_link_shaders + tu_pipeline.cc. */
  NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                                const NmAirReflection *fs,
-diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
-index c34ecb7..13907c2 100644
 --- a/cpp/air-to-nir/src/ir3_pipeline.cpp
 +++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
 @@ -1,11 +1,21 @@
@@ -96,8 +92,6 @@ index c34ecb7..13907c2 100644
      // ir3_shader_from_nir takes ownership of `nir`!
      struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
      if (!shader) {
-diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 4c28514..74da352 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -1449,6 +1449,397 @@ static inline uint64_t nm_v2_uptime_ns(void) {

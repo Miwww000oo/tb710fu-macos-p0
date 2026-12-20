@@ -1,0 +1,299 @@
+--- a/cpp/air-to-nir/include/air_to_nir/mtlb_parser.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/mtlb_parser.hpp
+@@ -38,9 +38,12 @@ struct MtlbArchive {
+     const MtlbFunctionEntry *find_function(const std::string &name) const;
+ };
+ 
+-// Self-contained FIPS 180-4 SHA-256 (zero external deps).
++// SHA-256 of one buffer (accelerated via CommonCrypto on Apple platforms).
+ void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]);
+ 
++// SHA-256 of the concatenation a || b without allocating a combined buffer.
++void sha256_bytes_2(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen, uint8_t out[32]);
++
+ // Parses a direct MTLB or universal FAT32 (0xcafebabe) Metal library container.
+ // For FAT32 containers, selects the highest-version AIR MTLB slice (ignoring AGX Mach-O slices).
+ // Input buffer must stay alive for the lifetime of pointers in `out`.
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -877,12 +877,8 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+     put_bytes(file_buf, key->bytes, 32);
+     if (file_buf.size() != 96) return NM_AIR_CACHE_ERR_INVALID;
+ 
+-    std::vector<uint8_t> auth_buf;
+-    auth_buf.reserve(96 + payload.size());
+-    put_bytes(auth_buf, file_buf.data(), 96);
+-    put_bytes(auth_buf, payload.data(), payload.size());
+     uint8_t file_sha[32]{};
+-    nm::air::sha256_bytes(auth_buf.data(), auth_buf.size(), file_sha);
++    nm::air::sha256_bytes_2(file_buf.data(), 96u, payload.data(), payload.size(), file_sha);
+ 
+     put_bytes(file_buf, file_sha, 32);
+     // Header must be exactly 128 bytes
+@@ -979,12 +975,8 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
+         return NM_AIR_CACHE_ERR_CORRUPT;
+     }
+ 
+-    std::vector<uint8_t> auth_buf;
+-    auth_buf.reserve(96 + payload_bytes);
+-    put_bytes(auth_buf, raw_data, 96);
+-    put_bytes(auth_buf, raw_data + 128, payload_bytes);
+     uint8_t calc_sha[32]{};
+-    nm::air::sha256_bytes(auth_buf.data(), auth_buf.size(), calc_sha);
++    nm::air::sha256_bytes_2(raw_data, 96u, raw_data + 128u, payload_bytes, calc_sha);
+     if (std::memcmp(calc_sha, file_sha, 32) != 0) return NM_AIR_CACHE_ERR_CORRUPT;
+ 
+     const std::string expected_rev = nm_air_compiler_revision();
+@@ -1125,11 +1117,22 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
+         (void)::close(fd);
+         return NM_AIR_CACHE_ERR_IO;
+     }
+-    if (st.st_size < 128 || static_cast<size_t>(st.st_size) > kMaxCacheFileBytes) {
++    const size_t file_size = static_cast<size_t>(st.st_size);
++    if (st.st_size < 128 || file_size > kMaxCacheFileBytes) {
+         (void)::close(fd);
+         return NM_AIR_CACHE_ERR_CORRUPT;
+     }
+-    std::vector<uint8_t> raw(static_cast<size_t>(st.st_size));
++    // Cache entries are published atomically via temp-file + rename() and never mutated in
++    // place, so a private read-only mapping is safe and avoids a full-file read() copy.
++    void *mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
++    if (mapped != MAP_FAILED) {
++        (void)::close(fd);
++        const NmAirCacheStatus mapped_status =
++            decode_cache_blob(static_cast<const uint8_t *>(mapped), file_size, chip_id, key, out_shader);
++        (void)::munmap(mapped, file_size);
++        return mapped_status;
++    }
++    std::vector<uint8_t> raw(file_size);
+     size_t got = 0;
+     while (got < raw.size()) {
+         ssize_t n = ::read(fd, raw.data() + got, raw.size() - got);
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -3747,10 +3747,43 @@ private:
+                     out.ssa = nir_bitcast_vector(&b_, s, dbs);
+                     return true;
+                 }
+-                // Handle promoted half bitcast (e.g. half <-> i16 when allow_fp16=false)
+-                if (!opts_.allow_fp16 && s->num_components == dnc) {
+-                    if (sbs == 32 && dbs == 16) { out.ssa = nir_f2f16(&b_, s); return true; }
+-                    if (sbs == 16 && dbs == 32) { out.ssa = nir_f2f32(&b_, s); return true; }
++                // Handle promoted-half bitcasts when allow_fp16=false. NIR represents every
++                // AIR half lane as a 32-bit float in that mode, so a bitcast that changes lane
++                // shape (e.g. v4f16 <-> v2i32) must first repack through real 16-bit half lanes
++                // before reinterpreting the bit pattern.
++                if (!opts_.allow_fp16) {
++                    auto is_half_scalar_or_vec = [&](uint32_t tid) -> bool {
++                        if (tid >= cur_mod_->types.size()) return false;
++                        const AirType &t = cur_mod_->types[tid];
++                        if (t.kind == TypeKind::Half) return true;
++                        return t.kind == TypeKind::Vector &&
++                               t.elem_type < cur_mod_->types.size() &&
++                               cur_mod_->types[t.elem_type].kind == TypeKind::Half;
++                    };
++                    const bool src_is_half = is_half_scalar_or_vec(src.type_id);
++                    const bool dst_is_half = is_half_scalar_or_vec(dst_tid);
++                    if (src_is_half && !dst_is_half) {
++                        nir_def *packed16 = (s->bit_size == 16u) ? s : nir_f2f16(&b_, s);
++                        if (packed16->num_components == dnc && packed16->bit_size == dbs) {
++                            out.ssa = packed16;
++                            return true;
++                        }
++                        if (packed16->bit_size * packed16->num_components == dnc * dbs) {
++                            out.ssa = nir_bitcast_vector(&b_, packed16, dbs);
++                            return true;
++                        }
++                    } else if (!src_is_half && dst_is_half) {
++                        nir_def *lanes16 = nullptr;
++                        if (s->bit_size == 16u && s->num_components == dnc) {
++                            lanes16 = s;
++                        } else if (s->bit_size * s->num_components == dnc * 16u) {
++                            lanes16 = nir_bitcast_vector(&b_, s, 16u);
++                        }
++                        if (lanes16 && lanes16->bit_size == 16u && lanes16->num_components == dnc) {
++                            out.ssa = nir_f2f32(&b_, lanes16);
++                            return true;
++                        }
++                    }
+                 }
+                 {
+                     const uint32_t air_src_tid = src.type_id;
+--- a/cpp/air-to-nir/src/mtlb_parser.cpp
++++ b/cpp/air-to-nir/src/mtlb_parser.cpp
+@@ -3,6 +3,9 @@
+ 
+ #include <cstring>
+ #include <tuple>
++#if defined(__APPLE__)
++#include <CommonCrypto/CommonDigest.h>
++#endif
+ 
+ namespace nm::air {
+ 
+@@ -47,6 +50,20 @@ uint32_t tag4(char a, char b, char c, char d) {
+ } // namespace
+ 
+ void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
++#if defined(__APPLE__)
++    CC_SHA256_CTX ctx;
++    CC_SHA256_Init(&ctx);
++    const uint8_t *p = data;
++    size_t rem = len;
++    while (rem > 0u) {
++        const size_t step = rem > (size_t)(1u << 30) ? (size_t)(1u << 30) : rem;
++        CC_SHA256_Update(&ctx, p, (CC_LONG)step);
++        p += step;
++        rem -= step;
++    }
++    CC_SHA256_Final(out, &ctx);
++    return;
++#else
+     static constexpr uint32_t k[64] = {
+         0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+         0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+@@ -112,6 +129,33 @@ void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
+         out[i * 4 + 2] = static_cast<uint8_t>((h[i] >> 8) & 0xFFu);
+         out[i * 4 + 3] = static_cast<uint8_t>(h[i] & 0xFFu);
+     }
++#endif
++}
++
++void sha256_bytes_2(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen, uint8_t out[32]) {
++#if defined(__APPLE__)
++    CC_SHA256_CTX ctx;
++    CC_SHA256_Init(&ctx);
++    const uint8_t *bufs[2] = {a, b};
++    const size_t lens[2] = {alen, blen};
++    for (int i = 0; i < 2; ++i) {
++        const uint8_t *p = bufs[i];
++        size_t rem = lens[i];
++        while (rem > 0u) {
++            const size_t step = rem > (size_t)(1u << 30) ? (size_t)(1u << 30) : rem;
++            CC_SHA256_Update(&ctx, p, (CC_LONG)step);
++            p += step;
++            rem -= step;
++        }
++    }
++    CC_SHA256_Final(out, &ctx);
++#else
++    std::vector<uint8_t> tmp;
++    tmp.reserve(alen + blen);
++    if (a && alen > 0u) tmp.insert(tmp.end(), a, a + alen);
++    if (b && blen > 0u) tmp.insert(tmp.end(), b, b + blen);
++    sha256_bytes(tmp.data(), tmp.size(), out);
++#endif
+ }
+ 
+ const MtlbFunctionEntry *MtlbArchive::find_function(const std::string &name) const {
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2352,7 +2352,7 @@ struct NMV2PendingSmallSlice {
+ };
+ 
+ // nm03 P0-3: 256 KiB append-only IR3 shader binary slab (256B aligned, <=64 KiB shaders).
+-static constexpr uint64_t kNMV2ShaderSlabBytes = 256ULL * 1024ULL;
++static constexpr uint64_t kNMV2ShaderSlabBytes = 1024ULL * 1024ULL;
+ static constexpr uint64_t kNMV2ShaderSlabAlign = 256ULL;
+ static constexpr uint64_t kNMV2ShaderSlabMaxAllocBytes = 64ULL * 1024ULL;
+ 
+@@ -2380,7 +2380,7 @@ static constexpr uint64_t kNMV2ShaderSlabMaxAllocBytes = 64ULL * 1024ULL;
+ 
+ // nm04a Pillar 2: 64 KiB append-only BO slab for pre-compiled A740 `CP_SET_DRAW_STATE` group 0
+ // immutable PSO state segments (16B aligned, FNV-1a + byte-equal deduplicated).
+-static constexpr uint64_t kNMV2SdsSlabBytes = 64ULL * 1024ULL;
++static constexpr uint64_t kNMV2SdsSlabBytes = 256ULL * 1024ULL;
+ static constexpr uint64_t kNMV2SdsAlign = 16ULL;
+ static constexpr size_t kNMV2SdsMaxDedupEntries = 2048u;
+ 
+@@ -4867,11 +4867,14 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+         }
+         if (chosen) break;
+ 
++        const uint64_t slab_alloc_t0 = nm_v2_uptime_ns();
+         NmV2ResourceInfo slabBo{};
+         int32_t arc = nm_v2_resource_alloc(_dev, NM_RES_SHADER_BINARY, kNMV2ShaderSlabBytes, 4096,
+                                            NM_FMT_NONE, (uint32_t)kNMV2ShaderSlabBytes, 1u,
+                                            (uint32_t)kNMV2ShaderSlabBytes, 0ULL, &slabBo);
++        bool slab_retry = false;
+         if (arc != NM_V2_OK || slabBo.token_id == 0 || !slabBo.cpu_ptr) {
++            slab_retry = true;
+             [self _reclaimGpuMemoryForAllocFailure];
+             slabBo = NmV2ResourceInfo{};
+             arc = nm_v2_resource_alloc(_dev, NM_RES_SHADER_BINARY, kNMV2ShaderSlabBytes, 4096,
+@@ -4882,6 +4885,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+                 return NO;
+             }
+         }
++        const uint64_t slab_alloc_ns = nm_v2_uptime_ns() - slab_alloc_t0;
+         NMV2ShaderBinarySlab *fresh = [[NMV2ShaderBinarySlab alloc] init];
+         fresh->_backendBox = _backendBox;
+         fresh->_res = slabBo;
+@@ -4890,6 +4894,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+         __attribute__((objc_precise_lifetime)) NMV2ShaderBinarySlab *discard = nil;
+         BOOL epochChanged = NO;
+         BOOL closing = NO;
++        BOOL freshInstalled = NO;
+         NMV2_LOCK_RAW(_smallBufLock) {
+             if (_smallBufClosing) {
+                 closing = YES;
+@@ -4914,9 +4919,17 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+                 chosen = fresh;
+                 sliceOff = 0ULL;
+                 _diagShaderSlabAllocs.fetch_add(1ULL, std::memory_order_relaxed);
++                freshInstalled = YES;
+             }
+         }
+         discard = nil;
++        if (freshInstalled && (slab_alloc_ns >= 1000000ull || slab_retry)) {
++            os_log(nm_v2_os_log(),
++                   "nmv2-slab-evt pid=%d kind=shader bytes=%llu alloc_us=%llu retry=%d slaballocs=%llu",
++                   (int)getpid(), (unsigned long long)kNMV2ShaderSlabBytes,
++                   (unsigned long long)(slab_alloc_ns / 1000ull), slab_retry ? 1 : 0,
++                   (unsigned long long)_diagShaderSlabAllocs.load(std::memory_order_relaxed));
++        }
+         if (closing) {
+             if (outRc) *outRc = NM_V2_ERR_FAULT;
+             return NO;
+@@ -5016,10 +5029,12 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+             return YES;
+         }
+ 
++        const uint64_t sds_alloc_t0 = nm_v2_uptime_ns();
+         NmV2ResourceInfo slabBo{};
+         const int32_t arc = nm_v2_resource_alloc(_dev, NM_RES_BUFFER, kNMV2SdsSlabBytes, 4096,
+                                                  NM_FMT_NONE, (uint32_t)kNMV2SdsSlabBytes, 1u,
+                                                  (uint32_t)kNMV2SdsSlabBytes, 0ULL, &slabBo);
++        const uint64_t sds_alloc_ns = nm_v2_uptime_ns() - sds_alloc_t0;
+         if (arc != NM_V2_OK || slabBo.token_id == 0 || !slabBo.cpu_ptr || (slabBo.gpu_va & 15ULL) != 0ULL) {
+             if (arc == NM_V2_OK && slabBo.token_id != 0) {
+                 nm_v2_resource_destroy(_dev, slabBo.token_id, slabBo.token_generation,
+@@ -5039,6 +5054,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+         __attribute__((objc_precise_lifetime)) NMV2StateSegmentSlab *discard = nil;
+         BOOL epochChanged = NO;
+         BOOL closing = NO;
++        BOOL freshInstalled = NO;
+         NMV2_LOCK_RAW(_smallBufLock) {
+             if (_smallBufClosing) {
+                 closing = YES;
+@@ -5082,6 +5098,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+                         _curSdsSlab = fresh;
+                         chosen = fresh;
+                         sliceOff = 0ULL;
++                        freshInstalled = YES;
+                     }
+                 }
+             }
+@@ -5089,6 +5106,12 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+         discard = nil;
+         if (*outSlab) return YES;
+         if (closing) return NO;
++        if (freshInstalled && sds_alloc_ns >= 1000000ull) {
++            os_log(nm_v2_os_log(),
++                   "nmv2-slab-evt pid=%d kind=sds bytes=%llu alloc_us=%llu",
++                   (int)getpid(), (unsigned long long)kNMV2SdsSlabBytes,
++                   (unsigned long long)(sds_alloc_ns / 1000ull));
++        }
+         if (chosen) {
+             // #912 P0-2: Publish to `_sdsDedup` strictly AFTER `mark_cpu_written` + Release fence!
+             nm_v2_resource_mark_cpu_written(_dev, chosen->_res.token_id, chosen->_res.token_generation,

@@ -1,0 +1,280 @@
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -31,6 +31,50 @@ use native_metal_schema::{
+     VisibilityResultType, ADRENO740_CHIP_ID, ADRENO740_GMEM_BYTES,
+ };
+ 
++/// Append-only slow-path log for device-lock diagnostics (only slow events write a line).
++#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++fn nmv2_slow_log(args: std::fmt::Arguments<'_>) {
++    use std::io::Write;
++    let line = format!("[pid={}] {}\n", std::process::id(), args);
++    if let Ok(mut f) = std::fs::OpenOptions::new()
++        .create(true)
++        .append(true)
++        .open("/tmp/nmv2-rust-slow.log")
++    {
++        let _ = f.write_all(line.as_bytes());
++    }
++}
++
++#[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++fn nmv2_slow_log(_args: std::fmt::Arguments<'_>) {}
++
++/// Logs when a device-inner section waits on the mutex or holds it for >=5 ms.
++struct NmV2HoldTimer {
++    t0: std::time::Instant,
++    wait_ns: u64,
++    name: &'static str,
++}
++
++impl NmV2HoldTimer {
++    fn new(name: &'static str, wait_ns: u64) -> Self {
++        Self { t0: std::time::Instant::now(), wait_ns, name }
++    }
++}
++
++impl Drop for NmV2HoldTimer {
++    fn drop(&mut self) {
++        let hold_ns = self.t0.elapsed().as_nanos() as u64;
++        if hold_ns >= 5_000_000 || self.wait_ns >= 5_000_000 {
++            nmv2_slow_log(format_args!(
++                "hold name={} wait_us={} hold_us={}",
++                self.name,
++                self.wait_ns / 1000,
++                hold_ns / 1000
++            ));
++        }
++    }
++}
++
+ const MAX_BINDLESS_REFS: u32 = 4096;
+ const MAX_CACHE_ATTACHMENT_FORMATS: u32 = 64;
+ const MAX_CACHE_LINKED_HASHES: u32 = 4096;
+@@ -1243,9 +1287,12 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         let d = unsafe { &*dev };
++        let purge_wait_t0 = std::time::Instant::now();
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
++        let purge_wait_ns = purge_wait_t0.elapsed().as_nanos() as u64;
++        let _purge_hold_timer = NmV2HoldTimer::new("purge", purge_wait_ns);
+         g.poll_status_page_retire();
+         g.backend.purge_ib_pool();
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+@@ -1286,6 +1333,7 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         let d = unsafe { &*dev };
++        let sweep_wait_t0 = std::time::Instant::now();
+         let mut g = if max_idle_ms == 0 {
+             match d.inner.lock() {
+                 Ok(guard) => guard,
+@@ -1303,6 +1351,8 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
+                 Err(std::sync::TryLockError::Poisoned(_)) => return NM_V2_ERR_FAULT,
+             }
+         };
++        let sweep_wait_ns = sweep_wait_t0.elapsed().as_nanos() as u64;
++        let _sweep_hold_timer = NmV2HoldTimer::new("sweep", sweep_wait_ns);
+         g.poll_status_page_retire();
+         g.drain_retired_fence_bo_frees(false);
+         let ttl = if max_idle_ms == 0 {
+@@ -1496,11 +1546,16 @@ fn resource_alloc_impl(
+     };
+     const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+     let d = unsafe { &*dev };
++    let alloc_wait_t0 = std::time::Instant::now();
++    let mut alloc_lock_wait_ns: u64 = 0;
++    let mut alloc_kernel_ns: u64 = 0;
+     let (mut g, desc) = {
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
++        alloc_lock_wait_ns = alloc_wait_t0.elapsed().as_nanos() as u64;
+         g.last_error.clear();
++        let alloc_kernel_t0 = std::time::Instant::now();
+         let alloc_res = match g.backend.allocate_or_import(&req) {
+             Ok(desc) => Ok(desc),
+             Err(e) => {
+@@ -1531,6 +1586,7 @@ fn resource_alloc_impl(
+                 g.backend.allocate_or_import(&req)
+             }
+         };
++        alloc_kernel_ns = alloc_kernel_t0.elapsed().as_nanos() as u64;
+         match alloc_res {
+             Ok(desc) => (g, desc),
+             Err(e) => {
+@@ -1632,6 +1688,7 @@ fn resource_alloc_impl(
+             }
+         }
+     };
++    let _alloc_hold_timer = NmV2HoldTimer::new("alloc", alloc_lock_wait_ns);
+     g.sync_registry_generation();
+     let reg_res = match g.registry.register_resource(desc, None, None) {
+         Ok(tok) => Ok(tok),
+@@ -1712,6 +1769,18 @@ fn resource_alloc_impl(
+             stride_bytes: desc.stride_bytes,
+         };
+     }
++    let alloc_total_ns = alloc_wait_t0.elapsed().as_nanos() as u64;
++    if alloc_total_ns >= 5_000_000 || alloc_kernel_ns >= 2_000_000 {
++        nmv2_slow_log(format_args!(
++            "alloc total_us={} wait_us={} kernel_us={} kind={} size={} import={}",
++            alloc_total_ns / 1000,
++            alloc_lock_wait_ns / 1000,
++            alloc_kernel_ns / 1000,
++            req.kind,
++            req.size_bytes,
++            if host_import_addr != 0 { 1 } else { 0 }
++        ));
++    }
+     NM_V2_OK
+ }
+ 
+@@ -1847,9 +1916,11 @@ fn resource_create_view_impl(
+         return NM_V2_ERR_INVALID_ARG;
+     }
+     let d = unsafe { &*dev };
++    let view_wait_t0 = std::time::Instant::now();
+     let Ok(mut g) = d.inner.lock() else {
+         return NM_V2_ERR_FAULT;
+     };
++    let view_wait_ns = view_wait_t0.elapsed().as_nanos() as u64;
+     g.last_error.clear();
+     let parent_tok = token_from_raw(parent_id, parent_gen, parent_kind, parent_flags);
+     let parent_desc = match g.registry.get_live(parent_tok) {
+@@ -2043,6 +2114,20 @@ fn resource_create_view_impl(
+             stride_bytes: view_desc.stride_bytes,
+         };
+     }
++    let view_total_ns = view_wait_t0.elapsed().as_nanos() as u64;
++    if view_total_ns >= 2_000_000 {
++        nmv2_slow_log(format_args!(
++            "create_view total_us={} wait_us={} body_us={} kind={} layout={} size={} off={} parent={}",
++            view_total_ns / 1000,
++            view_wait_ns / 1000,
++            view_total_ns.saturating_sub(view_wait_ns) / 1000,
++            view_kind,
++            view_layout,
++            view_size_bytes,
++            byte_offset,
++            parent_id
++        ));
++    }
+     NM_V2_OK
+ }
+ 
+@@ -2380,9 +2465,12 @@ fn resource_destroy_impl(
+         return (NM_V2_ERR_INVALID_ARG, NM_V2_DESTROY_FAILED);
+     }
+     let d = unsafe { &*dev };
++    let destroy_wait_t0 = std::time::Instant::now();
+     let Ok(mut g) = d.inner.lock() else {
+         return (NM_V2_ERR_FAULT, NM_V2_DESTROY_FAILED);
+     };
++    let destroy_wait_ns = destroy_wait_t0.elapsed().as_nanos() as u64;
++    let _destroy_hold_timer = NmV2HoldTimer::new("destroy", destroy_wait_ns);
+     d.drain_pending_cpu_writes(&mut g);
+     let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+     let key = ex_root_key(tok);
+@@ -2918,9 +3006,12 @@ pub extern "C" fn nm_v2_resource_prepare_cpu_read(
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         let d = unsafe { &*dev };
++        let prepread_wait_t0 = std::time::Instant::now();
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
++        let prepread_wait_ns = prepread_wait_t0.elapsed().as_nanos() as u64;
++        let _prepread_hold_timer = NmV2HoldTimer::new("prep_read", prepread_wait_ns);
+         d.drain_pending_cpu_writes(&mut g);
+         let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+         let desc = match g.registry.get_live(tok) {
+@@ -7691,10 +7782,13 @@ fn batch_commit_impl(
+         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
+         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
+         let oq_scratch = taken_plan.oq_scratch();
++        let p1_wait_t0 = std::time::Instant::now();
+         let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_trigger_path) = {
+             let Ok(mut g) = d.inner.lock() else {
+                 return NM_V2_ERR_FAULT;
+             };
++            let p1_wait_ns = p1_wait_t0.elapsed().as_nanos() as u64;
++            let _p1_hold_timer = NmV2HoldTimer::new("commit1", p1_wait_ns);
+             d.drain_pending_cpu_writes(&mut g);
+             g.last_error.clear();
+             let as_gen = g.backend.address_space_generation();
+@@ -8150,10 +8244,16 @@ fn batch_commit_impl(
+         let seg_res = &borrowed_pm4.0;
+ 
+         // Phase 3 (locked): Cache maintenance, lease verification, kernel submit, and fence commit.
++        let p3_wait_t0 = std::time::Instant::now();
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
++        let p3_wait_ns = p3_wait_t0.elapsed().as_nanos() as u64;
++        let _p3_hold_timer = NmV2HoldTimer::new("commit3", p3_wait_ns);
++        let p3_phase_t0 = std::time::Instant::now();
++        let p3_drain_t0 = std::time::Instant::now();
+         d.drain_pending_cpu_writes(&mut g);
++        let p3_drain_ns = p3_drain_t0.elapsed().as_nanos() as u64;
+ 
+         // Mirror view cache transitions onto their owning root BO token and evaluate verified
+         // Managed NoCopy roots atomically under Phase 3 lock using `root_cleaned_cpu_gen`:
+@@ -8288,6 +8388,7 @@ fn batch_commit_impl(
+                 clean_roots.len()
+             );
+         }
++        let p3_clean_t0 = std::time::Instant::now();
+         let mut clean_err: Option<(NmResourceToken, _)> = None;
+         for &(root_tok, managed_info) in &clean_roots {
+             let (clean_res, cleaned_bytes) = if let Some((_, sz_bytes)) = managed_info {
+@@ -8312,6 +8413,7 @@ fn batch_commit_impl(
+                 g.telemetry.cache_clean_bytes = g.telemetry.cache_clean_bytes.saturating_add(cleaned_bytes);
+             }
+         }
++        let p3_clean_ns = p3_clean_t0.elapsed().as_nanos() as u64;
+         if clean_roots.capacity() <= 1024 {
+             clean_roots.clear();
+             g.clean_roots_scratch = clean_roots;
+@@ -8428,8 +8530,10 @@ fn batch_commit_impl(
+             }
+         }
+ 
++        let mut p3_submit_ns: u64 = 0;
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         let fence = {
++            let p3_submit_t0 = std::time::Instant::now();
+             let submit_res = if seg_res.segment_count == 0 {
+                 // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
+                 let nop = [0x7010_0001u32, 0u32];
+@@ -8621,6 +8725,7 @@ fn batch_commit_impl(
+                 }
+             };
+             drop(borrowed_pm4);
++            p3_submit_ns = p3_submit_t0.elapsed().as_nanos() as u64;
+             match submit_res {
+                 Ok(f) => f,
+                 Err(e) => {
+@@ -8707,6 +8812,19 @@ fn batch_commit_impl(
+         g.checkin_prepared_vecs(recycled_vecs);
+         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
+         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
++        let p3_phase_ns = p3_phase_t0.elapsed().as_nanos() as u64;
++        if p3_phase_ns >= 5_000_000 || p3_wait_ns >= 5_000_000 {
++            nmv2_slow_log(format_args!(
++                "commit3 phase_us={} wait_us={} drain_us={} clean_us={} submit_us={} batch_id={} cmds={}",
++                p3_phase_ns / 1000,
++                p3_wait_ns / 1000,
++                p3_drain_ns / 1000,
++                p3_clean_ns / 1000,
++                p3_submit_ns / 1000,
++                next_id,
++                frozen.command_count
++            ));
++        }
+         let prof_submit_id = g.telemetry.submit_count;
+         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path);
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]

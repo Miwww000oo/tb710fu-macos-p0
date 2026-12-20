@@ -1,0 +1,790 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index c03022f..7003aff 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -590,6 +590,12 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+ 
+ void        nm_air_shader_free(NmAirCompiledShader *shader);
+ 
++/* Wall-clock split of the most recent nm_air_compile on the calling thread, in ns:
++ * out[0] AIR lowering + frontend NIR passes + ir3_finalize_nir (AIR -> NIR);
++ * out[1] NIR -> IR3 codegen and variant selection (IR3). Zero before the first
++ * compile, or when the Mesa backend is unavailable. */
++void        nm_air_last_phase_times(uint64_t out[2]);
++
+ /* Pure-C A740 VS -> VPC -> FS linkage helper matching Mesa ir3_link_shaders + tu_pipeline.cc. */
+ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
+                               const NmAirReflection *fs,
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index c34ecb7..13907c2 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1,11 +1,21 @@
+ // SPDX-License-Identifier: MIT
+ #include "air_to_nir_internal.hpp"
+ #include "air_to_nir/mtlb_parser.hpp"
++#include "air_to_nir/air_to_nir_cabi.h"
+ 
+ #include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <time.h>
++
++static thread_local uint64_t nm_air_last_phase_ns[2] = {0u, 0u};
++
++extern "C" void nm_air_last_phase_times(uint64_t out[2]) {
++    if (!out) return;
++    out[0] = nm_air_last_phase_ns[0];
++    out[1] = nm_air_last_phase_ns[1];
++}
+ 
+ namespace nm::air {
+ 
+@@ -746,6 +756,16 @@ bool ir3_bin_uses_relgpr_a0(const uint32_t *bin, uint32_t sizedwords) {
+     return false;
+ }
+ 
++static inline uint64_t nm_air_now_ns(void) {
++#if defined(__APPLE__)
++    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++#else
++    struct timespec ts{};
++    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++#endif
++}
++
+ } // namespace
+ #endif
+ 
+@@ -756,6 +776,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+                                         const LoweringOptions &opts,
+                                         void *mesa_ir3_safe_compiler) {
+     LoweringResult res;
++    nm_air_last_phase_ns[0] = 0u;
++    nm_air_last_phase_ns[1] = 0u;
+ #ifndef NM_AIR_HAS_MESA
+     (void)mesa_ir3_compiler;
+     (void)mesa_ir3_safe_compiler;
+@@ -775,6 +797,19 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         return res;
+     }
+ 
++    const uint64_t diag_start = nm_air_now_ns();
++    uint64_t diag_split = 0u;
++    struct PhaseScope {
++        uint64_t start;
++        uint64_t *split;
++        ~PhaseScope() {
++            const uint64_t end = nm_air_now_ns();
++            const uint64_t middle = *split ? *split : end;
++            nm_air_last_phase_ns[0] = middle >= start ? middle - start : 0u;
++            nm_air_last_phase_ns[1] = (*split && end >= *split) ? end - *split : 0u;
++        }
++    } phase_scope{diag_start, &diag_split};
++
+     NirBuildOutput built = lower_air_to_nir(compiler, mod, entry, opts);
+     if (built.status != NM_AIR_OK || !built.nir) {
+         res.status = built.status != NM_AIR_OK ? built.status : NM_AIR_ERR_NIR_LOWERING_FAILED;
+@@ -925,6 +960,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+             ? nir_shader_clone(nullptr, nir)
+             : nullptr;
+ 
++    diag_split = nm_air_now_ns();
++
+     // ir3_shader_from_nir takes ownership of `nir`!
+     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
+     if (!shader) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 4c28514..74da352 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1449,6 +1449,397 @@ static inline uint64_t nm_v2_uptime_ns(void) {
+     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+ }
+ 
++
++// ---------------------------------------------------------------------------
++// P0 compile / pipeline diagnostics (NativeMetal V2).
++// Existing nmv2-air-cache counters only report aggregate per-layer hits. These
++// records add per-call wall time (cache lookup, AIR->NIR->IR3 compile, cache
++// store) and per-pipeline creation time (in-memory PSO cache hit vs build), so
++// the AIR->NIR->IR3 translation cost can be separated from steady-state IR3
++// execution. Aggregation is a handful of relaxed atomics on compile and PSO
++// creation paths only. Detailed records go to a bounded ring and are written
++// to /tmp/nm_compile_dump[_<pid>].txt when /tmp/nm_compile_trigger[_<pid>]
++// exists (same on-demand pattern as the nm_prof_trigger pass profiler).
++// ---------------------------------------------------------------------------
++namespace nmv2_cdiag {
++
++enum Kind : uint8_t { kKindFunction = 0, kKindComputePso = 1, kKindRenderPso = 2 };
++enum Source : uint8_t {
++    kSourceNone = 0,
++    kSourceMemory = 1,   // function already compiled in memory
++    kSourceWritable = 2, // writable AIR cache (per-user, or WindowServer air-v3)
++    kSourcePack = 3,     // bundle seed pack (NMAIRPK1)
++    kSourceSystem = 4,   // read-only system AIR cache
++    kSourceSeed = 5,     // seed cache directory
++    kSourceCold = 6,     // cold AIR -> NIR -> IR3 compile
++    kSourceDeferred = 7, // missing linked functions; compiled at pipeline creation
++    kSourceFail = 8,
++    kSourceBuilt = 9,    // newly built PSO
++};
++
++enum Result : uint8_t { kOk = 0, kFail = 1, kDeferred = 2, kPsoHit = 3 };
++
++constexpr uint32_t kCapacity = 256;
++struct Record {
++    uint64_t when_ns;
++    uint64_t total_ns;
++    uint64_t compile_ns;
++    uint64_t air_to_nir_ns;
++    uint64_t ir3_codegen_ns;
++    uint64_t lookup_ns;
++    uint64_t store_ns;
++    uint64_t key_lo;
++    uint64_t seq;
++    uint64_t thread;
++    char name[40];
++    uint8_t kind;
++    uint8_t source;
++    uint8_t result;
++    uint8_t pad;
++};
++
++static Record gRing[kCapacity];
++static Record gDump[kCapacity];
++static uint32_t gRingNext = 0;
++static uint32_t gRingSeen = 0;
++static os_unfair_lock gRingLock = OS_UNFAIR_LOCK_INIT;
++static os_unfair_lock gDumpLock = OS_UNFAIR_LOCK_INIT;
++static std::atomic<uint64_t> gNextSeq{1};
++static std::atomic<uint64_t> gLastCheckNs{0};
++
++static std::atomic<uint64_t> gFnCalls{0}, gFnMemory{0}, gFnWritable{0}, gFnPack{0};
++static std::atomic<uint64_t> gFnSystem{0}, gFnSeed{0}, gFnCold{0}, gFnDeferred{0}, gFnFail{0};
++static std::atomic<uint64_t> gFnTotalNs{0}, gFnLookupNs{0}, gFnCompileNs{0}, gFnStoreNs{0};
++static std::atomic<uint64_t> gFnAirToNirNs{0}, gFnIr3Ns{0};
++static std::atomic<uint64_t> gFnLastNs{0}, gFnColdTotalNs{0}, gFnColdMaxNs{0};
++
++static std::atomic<uint64_t> gPsoCalls{0}, gPsoHits{0}, gPsoBuilt{0}, gPsoFail{0};
++static std::atomic<uint64_t> gPsoTotalNs{0}, gPsoCompileNs{0}, gPsoMaxNs{0};
++
++static inline void note_max(std::atomic<uint64_t> &slot, uint64_t value) {
++    uint64_t cur = slot.load(std::memory_order_relaxed);
++    while (cur < value && !slot.compare_exchange_weak(cur, value, std::memory_order_relaxed)) {}
++}
++
++static inline void copy_name(char (&dst)[40], const char *src) {
++    if (!src) src = "";
++    size_t n = 0;
++    while (n + 1u < sizeof(dst) && src[n] != '\0') {
++        dst[n] = src[n];
++        ++n;
++    }
++    dst[n] = '\0';
++    for (size_t i = n + 1u; i < sizeof(dst); ++i) dst[i] = '\0';
++}
++
++static const char *source_name(uint8_t source) {
++    switch (source) {
++    case kSourceMemory: return "mem";
++    case kSourceWritable: return "wr";
++    case kSourcePack: return "pack";
++    case kSourceSystem: return "sys";
++    case kSourceSeed: return "seed";
++    case kSourceCold: return "cold";
++    case kSourceDeferred: return "defer";
++    case kSourceFail: return "fail";
++    case kSourceBuilt: return "built";
++    default: return "none";
++    }
++}
++
++static const char *kind_name(uint8_t kind) {
++    switch (kind) {
++    case kKindComputePso: return "pso-cs";
++    case kKindRenderPso: return "pso-r";
++    default: return "fn";
++    }
++}
++
++static const char *result_name(uint8_t result) {
++    switch (result) {
++    case kOk: return "ok";
++    case kDeferred: return "deferred";
++    case kPsoHit: return "hit";
++    default: return "fail";
++    }
++}
++
++static inline uint64_t uptime_ns(void) { return nm_v2_uptime_ns(); }
++
++static void push_ring(const Record &record) {
++    os_unfair_lock_lock(&gRingLock);
++    gRing[gRingNext] = record;
++    gRingNext = (gRingNext + 1u) % kCapacity;
++    if (gRingSeen < kCapacity) gRingSeen += 1u;
++    os_unfair_lock_unlock(&gRingLock);
++}
++
++static void write_dump_file(const char *path, uint32_t count) {
++    FILE *fp = fopen(path, "w");
++    if (!fp) return;
++    const uint64_t calls = gFnCalls.load(std::memory_order_relaxed);
++    const uint64_t cold = gFnCold.load(std::memory_order_relaxed);
++    fprintf(fp, "[NM-CDIAG pid=%d] fn calls=%llu mem=%llu wr=%llu pack=%llu sys=%llu seed=%llu cold=%llu defer=%llu fail=%llu\n",
++            (int)getpid(),
++            (unsigned long long)calls,
++            (unsigned long long)gFnMemory.load(std::memory_order_relaxed),
++            (unsigned long long)gFnWritable.load(std::memory_order_relaxed),
++            (unsigned long long)gFnPack.load(std::memory_order_relaxed),
++            (unsigned long long)gFnSystem.load(std::memory_order_relaxed),
++            (unsigned long long)gFnSeed.load(std::memory_order_relaxed),
++            (unsigned long long)cold,
++            (unsigned long long)gFnDeferred.load(std::memory_order_relaxed),
++            (unsigned long long)gFnFail.load(std::memory_order_relaxed));
++    if (calls > 0) {
++        fprintf(fp, "[NM-CDIAG] fn time avg_us=%.1f last_us=%.1f cold_avg_us=%.1f cold_max_us=%.1f lookup_us=%llu compile_us=%llu nir_us=%llu ir3_us=%llu store_us=%llu\n",
++                (double)gFnTotalNs.load(std::memory_order_relaxed) / 1000.0 / (double)calls,
++                (double)gFnLastNs.load(std::memory_order_relaxed) / 1000.0,
++                cold ? (double)gFnColdTotalNs.load(std::memory_order_relaxed) / 1000.0 / (double)cold : 0.0,
++                (double)gFnColdMaxNs.load(std::memory_order_relaxed) / 1000.0,
++                (unsigned long long)(gFnLookupNs.load(std::memory_order_relaxed) / 1000ull),
++                (unsigned long long)(gFnCompileNs.load(std::memory_order_relaxed) / 1000ull),
++                (unsigned long long)(gFnAirToNirNs.load(std::memory_order_relaxed) / 1000ull),
++                (unsigned long long)(gFnIr3Ns.load(std::memory_order_relaxed) / 1000ull),
++                (unsigned long long)(gFnStoreNs.load(std::memory_order_relaxed) / 1000ull));
++    }
++    const uint64_t psoCalls = gPsoCalls.load(std::memory_order_relaxed);
++    fprintf(fp, "[NM-CDIAG] pso calls=%llu hit=%llu built=%llu fail=%llu avg_us=%.1f max_us=%.1f fncompile_us=%llu\n",
++            (unsigned long long)psoCalls,
++            (unsigned long long)gPsoHits.load(std::memory_order_relaxed),
++            (unsigned long long)gPsoBuilt.load(std::memory_order_relaxed),
++            (unsigned long long)gPsoFail.load(std::memory_order_relaxed),
++            psoCalls ? (double)gPsoTotalNs.load(std::memory_order_relaxed) / 1000.0 / (double)psoCalls : 0.0,
++            (double)gPsoMaxNs.load(std::memory_order_relaxed) / 1000.0,
++            (unsigned long long)(gPsoCompileNs.load(std::memory_order_relaxed) / 1000ull));
++    for (uint32_t i = 0; i < count; ++i) {
++        const Record &r = gDump[i];
++        fprintf(fp, "#%llu t=%llu kind=%s src=%s res=%s total_us=%.1f compile_us=%.1f nir_us=%.1f ir3_us=%.1f lookup_us=%.1f store_us=%.1f key=%016llx tid=%llx name=%s\n",
++                (unsigned long long)r.seq,
++                (unsigned long long)(r.when_ns / 1000ull),
++                kind_name(r.kind), source_name(r.source), result_name(r.result),
++                (double)r.total_ns / 1000.0,
++                (double)r.compile_ns / 1000.0,
++                (double)r.air_to_nir_ns / 1000.0,
++                (double)r.ir3_codegen_ns / 1000.0,
++                (double)r.lookup_ns / 1000.0,
++                (double)r.store_ns / 1000.0,
++                (unsigned long long)r.key_lo,
++                (unsigned long long)r.thread,
++                r.name);
++    }
++    fclose(fp);
++}
++
++static void maybe_dump(void) {
++    const uint64_t now = uptime_ns();
++    uint64_t last = gLastCheckNs.load(std::memory_order_relaxed);
++    if (now < last + 250000000ull) return; // at most one trigger check per 250 ms
++    if (!gLastCheckNs.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
++    if (!os_unfair_lock_trylock(&gDumpLock)) return;
++
++    char perPid[64] = {0};
++    snprintf(perPid, sizeof(perPid), "/tmp/nm_compile_trigger_%d", (int)getpid());
++    const bool usePid = (access(perPid, F_OK) == 0);
++    const char *trigger = usePid ? perPid : "/tmp/nm_compile_trigger";
++    if (usePid || access(trigger, F_OK) == 0) {
++        uint32_t count = 0;
++        os_unfair_lock_lock(&gRingLock);
++        count = gRingSeen;
++        const uint32_t start = (gRingNext + kCapacity - gRingSeen) % kCapacity;
++        for (uint32_t i = 0; i < count; ++i) gDump[i] = gRing[(start + i) % kCapacity];
++        os_unfair_lock_unlock(&gRingLock);
++
++        char path[64] = {0};
++        snprintf(path, sizeof(path), "/tmp/nm_compile_dump_%d.txt", (int)getpid());
++        write_dump_file(path, count);
++        write_dump_file("/tmp/nm_compile_dump.txt", count);
++        (void)unlink(trigger);
++    }
++    os_unfair_lock_unlock(&gDumpLock);
++}
++
++static void record_function(const Record &record) {
++    const uint64_t q = gFnCalls.fetch_add(1, std::memory_order_relaxed) + 1u;
++    gFnTotalNs.fetch_add(record.total_ns, std::memory_order_relaxed);
++    gFnLookupNs.fetch_add(record.lookup_ns, std::memory_order_relaxed);
++    gFnCompileNs.fetch_add(record.compile_ns, std::memory_order_relaxed);
++    gFnAirToNirNs.fetch_add(record.air_to_nir_ns, std::memory_order_relaxed);
++    gFnIr3Ns.fetch_add(record.ir3_codegen_ns, std::memory_order_relaxed);
++    gFnStoreNs.fetch_add(record.store_ns, std::memory_order_relaxed);
++    gFnLastNs.store(record.total_ns, std::memory_order_relaxed);
++    switch (record.source) {
++    case kSourceMemory: gFnMemory.fetch_add(1u, std::memory_order_relaxed); break;
++    case kSourceWritable: gFnWritable.fetch_add(1u, std::memory_order_relaxed); break;
++    case kSourcePack: gFnPack.fetch_add(1u, std::memory_order_relaxed); break;
++    case kSourceSystem: gFnSystem.fetch_add(1u, std::memory_order_relaxed); break;
++    case kSourceSeed: gFnSeed.fetch_add(1u, std::memory_order_relaxed); break;
++    case kSourceCold:
++        gFnCold.fetch_add(1u, std::memory_order_relaxed);
++        gFnColdTotalNs.fetch_add(record.total_ns, std::memory_order_relaxed);
++        note_max(gFnColdMaxNs, record.total_ns);
++        break;
++    case kSourceDeferred: gFnDeferred.fetch_add(1u, std::memory_order_relaxed); break;
++    default: break;
++    }
++    if (record.result == kFail) gFnFail.fetch_add(1u, std::memory_order_relaxed);
++    if (record.source != kSourceMemory || record.result != kOk || record.total_ns >= 100000ull) {
++        push_ring(record);
++    }
++    if (q == 1u || (q % 64ull) == 0ull) {
++        const uint64_t disk = gFnWritable.load(std::memory_order_relaxed) + gFnPack.load(std::memory_order_relaxed) +
++                              gFnSystem.load(std::memory_order_relaxed) + gFnSeed.load(std::memory_order_relaxed);
++        os_log(nm_v2_os_log(),
++               "nmv2-compile q=%llu mem=%llu disk=%llu cold=%llu fail=%llu cold_max=%llums last=%lluus",
++               (unsigned long long)q,
++               (unsigned long long)gFnMemory.load(std::memory_order_relaxed),
++               (unsigned long long)disk,
++               (unsigned long long)gFnCold.load(std::memory_order_relaxed),
++               (unsigned long long)gFnFail.load(std::memory_order_relaxed),
++               (unsigned long long)(gFnColdMaxNs.load(std::memory_order_relaxed) / 1000000ull),
++               (unsigned long long)(record.total_ns / 1000ull));
++    }
++    if (record.source == kSourceCold || record.result != kOk || record.total_ns >= 2000000ull) {
++        os_log(nm_v2_os_log(),
++               "nmv2-compile-evt pid=%d src=%{public}s res=%{public}s total=%lluus fn=%{public}s",
++               (int)getpid(), source_name(record.source), result_name(record.result),
++               (unsigned long long)(record.total_ns / 1000ull), record.name);
++        os_log(nm_v2_os_log(),
++               "nmv2-compile-evt2 lookup=%lluus compile=%lluus store=%lluus",
++               (unsigned long long)(record.lookup_ns / 1000ull),
++               (unsigned long long)(record.compile_ns / 1000ull),
++               (unsigned long long)(record.store_ns / 1000ull));
++    }
++    maybe_dump();
++}
++
++static void record_pso(const Record &record) {
++    const uint64_t q = gPsoCalls.fetch_add(1, std::memory_order_relaxed) + 1u;
++    gPsoTotalNs.fetch_add(record.total_ns, std::memory_order_relaxed);
++    gPsoCompileNs.fetch_add(record.compile_ns, std::memory_order_relaxed);
++    note_max(gPsoMaxNs, record.total_ns);
++    if (record.result == kPsoHit) gPsoHits.fetch_add(1u, std::memory_order_relaxed);
++    else if (record.result == kOk) gPsoBuilt.fetch_add(1u, std::memory_order_relaxed);
++    else gPsoFail.fetch_add(1u, std::memory_order_relaxed);
++    push_ring(record);
++    if (q == 1u || (q % 64ull) == 0ull) {
++        os_log(nm_v2_os_log(),
++               "nmv2-pso q=%llu hit=%llu built=%llu fail=%llu max=%llums last=%lluus",
++               (unsigned long long)q,
++               (unsigned long long)gPsoHits.load(std::memory_order_relaxed),
++               (unsigned long long)gPsoBuilt.load(std::memory_order_relaxed),
++               (unsigned long long)gPsoFail.load(std::memory_order_relaxed),
++               (unsigned long long)(gPsoMaxNs.load(std::memory_order_relaxed) / 1000000ull),
++               (unsigned long long)(record.total_ns / 1000ull));
++    }
++    if (record.result != kPsoHit && (record.total_ns >= 2000000ull || record.result != kOk)) {
++        os_log(nm_v2_os_log(),
++               "nmv2-pso-evt pid=%d kind=%{public}s res=%{public}s total=%lluus name=%{public}s",
++               (int)getpid(), kind_name(record.kind), result_name(record.result),
++               (unsigned long long)(record.total_ns / 1000ull), record.name);
++        os_log(nm_v2_os_log(),
++               "nmv2-pso-evt2 fncompile=%lluus key=%016llx",
++               (unsigned long long)(record.compile_ns / 1000ull),
++               (unsigned long long)record.key_lo);
++    }
++    maybe_dump();
++}
++
++// RAII scope for one nm_v2_compile_air_function_ex call.
++struct CompileScope {
++    uint64_t start_ns;
++    uint64_t lookup_ns;
++    uint64_t compile_ns;
++    uint64_t air_to_nir_ns;
++    uint64_t ir3_codegen_ns;
++    uint64_t store_ns;
++    uint64_t key_lo;
++    uint64_t thread;
++    uint8_t source;
++    uint8_t result;
++    char name[40];
++
++    explicit CompileScope(const char *fn_name)
++        : start_ns(uptime_ns()), lookup_ns(0), compile_ns(0), air_to_nir_ns(0), ir3_codegen_ns(0),
++          store_ns(0), key_lo(0), thread((uint64_t)(uintptr_t)pthread_self()), source(kSourceNone),
++          result(kFail) {
++        copy_name(name, fn_name);
++    }
++    void set_source(uint8_t s) { source = s; }
++    void set_phase_ns(uint64_t air_to_nir, uint64_t ir3_codegen) {
++        air_to_nir_ns = air_to_nir;
++        ir3_codegen_ns = ir3_codegen;
++    }
++    void set_key(const uint8_t *bytes, uint32_t count) {
++        uint64_t value = 0;
++        for (uint32_t i = 0; i < 8u && i < count; ++i) value |= (uint64_t)bytes[i] << (i * 8u);
++        key_lo = value;
++    }
++    ~CompileScope() {
++        Record r{};
++        r.when_ns = uptime_ns();
++        r.total_ns = r.when_ns >= start_ns ? r.when_ns - start_ns : 0;
++        r.compile_ns = compile_ns;
++        r.air_to_nir_ns = air_to_nir_ns;
++        r.ir3_codegen_ns = ir3_codegen_ns;
++        r.lookup_ns = lookup_ns;
++        r.store_ns = store_ns;
++        r.key_lo = key_lo;
++        r.seq = gNextSeq.fetch_add(1, std::memory_order_relaxed);
++        r.thread = thread;
++        r.kind = kKindFunction;
++        r.source = (source == kSourceNone && result == kFail) ? kSourceFail : source;
++        r.result = result;
++        copy_name(r.name, name);
++        record_function(r);
++    }
++    CompileScope(const CompileScope &) = delete;
++    CompileScope &operator=(const CompileScope &) = delete;
++};
++
++// RAII scope for one compute/render pipeline state creation.
++struct PsoScope {
++    uint64_t start_ns;
++    uint64_t compile_ns;
++    uint64_t key_lo;
++    uint64_t thread;
++    uint8_t kind;
++    uint8_t result;
++    char name[40];
++
++    PsoScope(uint8_t pso_kind, const char *pso_name)
++        : start_ns(uptime_ns()), compile_ns(0), key_lo(0),
++          thread((uint64_t)(uintptr_t)pthread_self()), kind(pso_kind), result(kFail) {
++        copy_name(name, pso_name);
++    }
++    void set_name(const char *pso_name) { copy_name(name, pso_name); }
++    void add_compile_ns(uint64_t ns) { compile_ns += ns; }
++    void set_key(const uint8_t digest[16]) {
++        uint64_t value = 0;
++        for (uint32_t i = 0; i < 8u; ++i) value |= (uint64_t)digest[i] << (i * 8u);
++        key_lo = value;
++    }
++    void hit() { result = kPsoHit; }
++    void ok() { result = kOk; }
++    ~PsoScope() {
++        Record r{};
++        r.when_ns = uptime_ns();
++        r.total_ns = r.when_ns >= start_ns ? r.when_ns - start_ns : 0;
++        r.compile_ns = compile_ns;
++        r.key_lo = key_lo;
++        r.seq = gNextSeq.fetch_add(1, std::memory_order_relaxed);
++        r.thread = thread;
++        r.kind = kind;
++        r.source = (result == kPsoHit) ? kSourceMemory : ((result == kOk) ? kSourceBuilt : kSourceFail);
++        r.result = result;
++        copy_name(r.name, name);
++        record_pso(r);
++    }
++    PsoScope(const PsoScope &) = delete;
++    PsoScope &operator=(const PsoScope &) = delete;
++};
++
++} // namespace nmv2_cdiag
++
+ static inline BOOL nm_v2_iosurface_coherency_cacheable(uint32_t mode) {
+     return (mode == NM_COHERENCY_OWNED_COHERENT ||
+             mode == NM_COHERENCY_HOST_IMPORT_EXPLICIT_MAINT);
+@@ -16179,11 +16570,15 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         return NO;
+     }
+ 
++    nmv2_cdiag::CompileScope cdiag(fn->_name ? fn->_name.UTF8String : nullptr);
++
+     NMV2_LOCK(fn) {
+         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
+         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
+         if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u && !hasLocalOverride &&
+             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
++            cdiag.set_source(nmv2_cdiag::kSourceMemory);
++            cdiag.result = nmv2_cdiag::kOk;
+             return YES;
+         }
+ 
+@@ -16288,9 +16683,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         bool haveKey = false;
+         bool cacheHit = false;
+         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
++        const uint64_t diag_lookup_start = nm_v2_uptime_ns();
+         if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {
+             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                 haveKey = true;
++                cdiag.set_key(cacheKey.bytes, (uint32_t)sizeof(cacheKey.bytes));
+             }
+         }
+         if (haveKey && cacheDir) {
+@@ -16298,6 +16695,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 ast = NM_AIR_OK;
+                 cacheHit = true;
+                 sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
++                cdiag.set_source(nmv2_cdiag::kSourceWritable);
+             }
+         }
+         if (!cacheHit && haveKey && seedPack) {
+@@ -16306,6 +16704,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 ast = NM_AIR_OK;
+                 cacheHit = true;
+                 sAirCachePackHits.fetch_add(1u, std::memory_order_relaxed);
++                cdiag.set_source(nmv2_cdiag::kSourcePack);
+             }
+         }
+         if (!cacheHit && haveKey && sysCacheDir && (!cacheDir || strcmp(sysCacheDir, cacheDir) != 0)) {
+@@ -16313,6 +16712,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 ast = NM_AIR_OK;
+                 cacheHit = true;
+                 sAirCacheSysHits.fetch_add(1u, std::memory_order_relaxed);
++                cdiag.set_source(nmv2_cdiag::kSourceSystem);
+             }
+         }
+         if (!cacheHit && haveKey && seedDir && (!cacheDir || strcmp(seedDir, cacheDir) != 0)) {
+@@ -16320,6 +16720,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 ast = NM_AIR_OK;
+                 cacheHit = true;
+                 sAirCacheSeedHits.fetch_add(1u, std::memory_order_relaxed);
++                cdiag.set_source(nmv2_cdiag::kSourceSeed);
+                 static const bool sLogSeed = []() {
+                     const char *e = getenv("NATIVE_METAL_LOG_SEED_CACHE");
+                     return e && e[0] != '\0' && e[0] != '0';
+@@ -16349,6 +16750,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                        sAirCacheColdMisses.load(std::memory_order_relaxed));
+             }
+         }
++        cdiag.lookup_ns = nm_v2_uptime_ns() - diag_lookup_start;
++
+         if (!cacheHit) {
+             const char *cacheOnlyEnv = getenv("NATIVE_METAL_AIR_CACHE_ONLY");
+             if (cacheOnlyEnv && cacheOnlyEnv[0] == '1') {
+@@ -16357,6 +16760,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+             } else {
+                 BOOL needArmTeardown = NO;
++                cdiag.set_source(nmv2_cdiag::kSourceCold);
++                const uint64_t diag_compile_start = nm_v2_uptime_ns();
+                 NMV2_AIR_COMPILER_LOCK(st) {
+                     if (!st->_airCompiler) {
+                         const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+@@ -16365,6 +16770,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                     if (st->_airCompiler) {
+                         st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+                         ast = nm_air_compile(st->_airCompiler, &req, &compiled);
++                        if (ast == NM_AIR_OK) {
++                            uint64_t phase_ns[2] = {0u, 0u};
++                            nm_air_last_phase_times(phase_ns);
++                            cdiag.set_phase_ns(phase_ns[0], phase_ns[1]);
++                        }
+                         st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+                         if (!st->_airCompilerTeardownPending) {
+                             st->_airCompilerTeardownPending = YES;
+@@ -16374,9 +16784,12 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                         ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                     }
+                 }
++                cdiag.compile_ns = nm_v2_uptime_ns() - diag_compile_start;
+                 if (ast == NM_AIR_OK && haveKey && cacheDir) {
+                     // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
++                    const uint64_t diag_store_start = nm_v2_uptime_ns();
+                     (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
++                    cdiag.store_ns = nm_v2_uptime_ns() - diag_store_start;
+                 }
+                 if (ast == NM_AIR_OK) {
+                     [st _scheduleDebouncedMallocRelief];
+@@ -16394,6 +16807,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+         } else {
+             BOOL needArmTeardown = NO;
++            cdiag.set_source(nmv2_cdiag::kSourceCold);
++            const uint64_t diag_compile_start = nm_v2_uptime_ns();
+             NMV2_AIR_COMPILER_LOCK(st) {
+                 if (!st->_airCompiler) {
+                     const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+@@ -16402,6 +16817,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 if (st->_airCompiler) {
+                     st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+                     ast = nm_air_compile(st->_airCompiler, &req, &compiled);
++                    if (ast == NM_AIR_OK) {
++                        uint64_t phase_ns[2] = {0u, 0u};
++                        nm_air_last_phase_times(phase_ns);
++                        cdiag.set_phase_ns(phase_ns[0], phase_ns[1]);
++                    }
+                     st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+                     if (!st->_airCompilerTeardownPending) {
+                         st->_airCompilerTeardownPending = YES;
+@@ -16411,6 +16831,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                     ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                 }
+             }
++            cdiag.compile_ns = nm_v2_uptime_ns() - diag_compile_start;
+             if (ast == NM_AIR_OK) {
+                 [st _scheduleDebouncedMallocRelief];
+             }
+@@ -16430,6 +16851,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             }
+             memcpy(fn->_fcHash, localFcHash, 32);
+             if (outDeferred) *outDeferred = YES;
++            cdiag.set_source(nmv2_cdiag::kSourceDeferred);
++            cdiag.result = nmv2_cdiag::kDeferred;
+             return YES;
+         }
+         if (ast != NM_AIR_OK || !compiled.ir3_bytes || compiled.ir3_byte_count == 0) {
+@@ -16697,6 +17120,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         }
+         fn->_ir3Bytecode = [NSData dataWithBytes:compiled.ir3_bytes length:compiled.ir3_byte_count];
+         fn->_hasAirCompiled = YES;
++        cdiag.result = nmv2_cdiag::kOk;
+         return YES;
+     }
+ }
+@@ -35363,6 +35787,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         (localSizeOverride != nullptr) &&
+         (localSizeOverride[0] != 0u || localSizeOverride[1] != 0u || localSizeOverride[2] != 0u);
+     NMV2Function *fn = (NMV2Function *)computeFunction;
++    nmv2_cdiag::PsoScope pso_diag(nmv2_cdiag::kKindComputePso, fn->_name ? fn->_name.UTF8String : nullptr);
+     std::vector<uint8_t> linkedHashes;
+     uint32_t missingLinked = 0;
+     NSArray<NMV2Function *> *resolvedLinked = nm_v2_collect_linked_functions(
+@@ -35380,9 +35805,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         hasAirSource && (hasLocalOverride || (resolvedLinked.count > 0 && missingLinked == 0));
+     if (needsCloneCompile) {
+         NMV2Function *specFn = nm_v2_clone_function_for_compile(fn);
+-        if (!nm_v2_compile_air_function_ex(st, specFn, nil, linkedFunctions, NO, NO, nullptr, error, 1u,
++        const uint64_t diag_compile_start = nm_v2_uptime_ns();
++        const BOOL diag_compiled = nm_v2_compile_air_function_ex(st, specFn, nil, linkedFunctions, NO, NO, nullptr, error, 1u,
+                                            hasLocalOverride ? localSizeOverride : nullptr,
+-                                           preloadedLibraries)) {
++                                           preloadedLibraries);
++        pso_diag.add_compile_ns(nm_v2_uptime_ns() - diag_compile_start);
++        if (!diag_compiled) {
+             nm_v2_diag_logf("newComputePipelineState -> nil (spec/linked compile failed fn=%s err=%s)",
+                             fn->_name.UTF8String ?: "",
+                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+@@ -35392,7 +35820,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     } else if (hasAirSource) {
+         // P0-2: Always route through @synchronized(fn) inside nm_v2_compile_air_function (fast-path
+         // returns immediately if already compiled) to avoid unsynchronized reads of _ir3Bytecode/ivars.
+-        if (!nm_v2_compile_air_function(st, fn, nil, linkedFunctions, error, preloadedLibraries)) {
++        const uint64_t diag_compile_start = nm_v2_uptime_ns();
++        const BOOL diag_compiled = nm_v2_compile_air_function(st, fn, nil, linkedFunctions, error, preloadedLibraries);
++        pso_diag.add_compile_ns(nm_v2_uptime_ns() - diag_compile_start);
++        if (!diag_compiled) {
+             nm_v2_diag_logf("newComputePipelineState -> nil (compile failed fn=%s err=%s)",
+                             fn->_name.UTF8String ?: "",
+                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+@@ -35477,9 +35908,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         return nil;
+     }
+     NSString *cacheKey = [NSString stringWithFormat:@"cs:%@", nm_v2_hex16(cacheDigest)];
++    pso_diag.set_key(cacheDigest);
+     NMV2_LOCK(st) {
+         id cached = st->_pipelineCache[cacheKey];
+         if ([cached isKindOfClass:[NMV2ComputePipelineState class]]) {
++            pso_diag.hit();
+             return (id<MTLComputePipelineState>)cached;
+         }
+     }
+@@ -35608,6 +36041,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         }
+         st->_pipelineCache[cacheKey] = pso;
+     }
++    pso_diag.ok();
+     dropPipelines = nil;
+     return pso;
+ }
+@@ -35749,6 +36183,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         fsFn = (NMV2Function *)descriptor.fragmentFunction;
+     }
+ 
++    const char *diag_vs_name = vsFn->_name ? vsFn->_name.UTF8String : nullptr;
++    const char *diag_fs_name = fsFn->_name ? fsFn->_name.UTF8String : nullptr;
++    char diag_name[40];
++    snprintf(diag_name, sizeof(diag_name), "%.16s+%.19s",
++             diag_vs_name ? diag_vs_name : "?", diag_fs_name ? diag_fs_name : "?");
++    nmv2_cdiag::PsoScope pso_diag(nmv2_cdiag::kKindRenderPso, diag_name);
++
+     std::vector<uint8_t> linkedHashes;
+     uint32_t vsMissingLinked = 0, fsMissingLinked = 0;
+     NSArray *vsPreloaded = descriptor.vertexPreloadedLibraries;
+@@ -35775,7 +36216,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     const BOOL vsHasAirSource = fnHasAirSource(vsFn);
+     if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 && vsHasAirSource) {
+         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
+-        if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
++        const uint64_t diag_compile_start = nm_v2_uptime_ns();
++        const BOOL diag_compiled = nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded);
++        pso_diag.add_compile_ns(nm_v2_uptime_ns() - diag_compile_start);
++        if (!diag_compiled) {
+             nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked compile failed vs=%s err=%s)",
+                             vsFn->_name.UTF8String ?: "",
+                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+@@ -35784,7 +36228,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         vsFn = linkedVs;
+     } else if (vsHasAirSource) {
+         // P0-2: Always synchronize via nm_v2_compile_air_function fast-path on shared MTLFunctions.
+-        if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
++        const uint64_t diag_compile_start = nm_v2_uptime_ns();
++        const BOOL diag_compiled = nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded);
++        pso_diag.add_compile_ns(nm_v2_uptime_ns() - diag_compile_start);
++        if (!diag_compiled) {
+             nm_v2_oslog_err("newRenderPSO -> nil (vs compile failed vs=%s err=%s)",
+                             vsFn->_name.UTF8String ?: "",
+                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+@@ -35800,8 +36247,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
+         if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
+             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
+-            if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
+-                                               NO, YES, nullptr, error, pipelineSamples, nullptr, fsPreloaded)) {
++            const uint64_t diag_compile_start = nm_v2_uptime_ns();
++            const BOOL diag_compiled = nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
++                                               NO, YES, nullptr, error, pipelineSamples, nullptr, fsPreloaded);
++            pso_diag.add_compile_ns(nm_v2_uptime_ns() - diag_compile_start);
++            if (!diag_compiled) {
+                 nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
+                                 fsFn->_name.UTF8String ?: "", pipelineSamples,
+                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+@@ -35809,8 +36259,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+             }
+             fsFn = specializedFs;
+         } else if (fsHasAirSource) {
+-            if (!nm_v2_compile_air_function_ex(st, fsFn, nil, descriptor.fragmentLinkedFunctions,
+-                                               NO, YES, nullptr, error, 1u, nullptr, fsPreloaded)) {
++            const uint64_t diag_compile_start = nm_v2_uptime_ns();
++            const BOOL diag_compiled = nm_v2_compile_air_function_ex(st, fsFn, nil, descriptor.fragmentLinkedFunctions,
++                                               NO, YES, nullptr, error, 1u, nullptr, fsPreloaded);
++            pso_diag.add_compile_ns(nm_v2_uptime_ns() - diag_compile_start);
++            if (!diag_compiled) {
+                 nm_v2_oslog_err("newRenderPSO -> nil (fs compile failed fs=%s err=%s)",
+                                 fsFn->_name.UTF8String ?: "",
+                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+@@ -36204,9 +36657,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         keyBuf[4u + i * 2u] = kHexDigits[cacheDigest[i] & 0xFu];
+     }
+     NSString *cacheKey = [[NSString alloc] initWithBytes:keyBuf length:sizeof(keyBuf) encoding:NSASCIIStringEncoding];
++    pso_diag.set_key(cacheDigest);
+     NMV2_LOCK(st) {
+         id cached = st->_pipelineCache[cacheKey];
+         if ([cached isKindOfClass:[NMV2RenderPipelineState class]]) {
++            pso_diag.hit();
+             return (id<MTLRenderPipelineState>)cached;
+         }
+     }
+@@ -36633,6 +37088,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         }
+         st->_pipelineCache[cacheKey] = pso;
+     }
++    pso_diag.ok();
+     dropPipelines = nil;
+     return pso;
+ }

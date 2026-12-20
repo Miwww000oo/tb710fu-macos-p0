@@ -60,6 +60,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0020-native-metal-p0-compile-pipeline-diag.patch",
     "patches/native-metal/0021-native-metal-p1-cast-cache-pso-diag.patch",
     "patches/native-metal/0022-native-metal-p2-fp16bitcast-cachefast-slabs.patch",
+    "patches/native-metal/0023-native-metal-p3-bigshader-slab-diag.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

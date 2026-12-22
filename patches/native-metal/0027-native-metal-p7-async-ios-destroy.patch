@@ -1,6 +1,53 @@
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -3078,7 +3078,8 @@ static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
+@@ -100,6 +100,46 @@ struct NMV2UnfairGuard {
+ extern "C" int __ulock_wait(uint32_t operation, void *addr, uint64_t value, uint32_t timeout_us);
+ extern "C" int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
+ 
++extern "C" void nm_v2_parallel_dcache_op(const void *ptr, size_t len, uint32_t civac) {
++    if (!ptr || len == 0) return;
++    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t(63);
++    const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + len;
++    const size_t total = end > start ? (end - start) : 0;
++    if (total == 0) return;
++    constexpr size_t kChunks = 4;
++    const size_t stride = ((total + kChunks - 1) / kChunks + 63u) & ~size_t(63u);
++    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
++    if (!q) {
++        if (civac) {
++            for (uintptr_t cur = start; cur < end; cur += 64) {
++                __asm__ volatile("dc civac, %0" :: "r"(cur) : "memory");
++            }
++        } else {
++            for (uintptr_t cur = start; cur < end; cur += 64) {
++                __asm__ volatile("dc cvac, %0" :: "r"(cur) : "memory");
++            }
++        }
++        __asm__ volatile("dsb sy" ::: "memory");
++        return;
++    }
++    dispatch_apply(kChunks, q, ^(size_t idx) {
++        const uintptr_t s = start + idx * stride;
++        if (s >= end) return;
++        const uintptr_t e = (s + stride < end) ? (s + stride) : end;
++        if (civac) {
++            for (uintptr_t cur = s; cur < e; cur += 64) {
++                __asm__ volatile("dc civac, %0" :: "r"(cur) : "memory");
++            }
++        } else {
++            for (uintptr_t cur = s; cur < e; cur += 64) {
++                __asm__ volatile("dc cvac, %0" :: "r"(cur) : "memory");
++            }
++        }
++        __asm__ volatile("dsb sy" ::: "memory");
++    });
++    __asm__ volatile("dsb sy" ::: "memory");
++}
++
+ namespace nm_v2_rt_sync {
+ 
+ // ChangeWord is adapted from drivers/TegraGM20BMetal/word_wait.h of brunostjohn/ios-on-switch-lmao
+@@ -3078,7 +3118,8 @@ static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
          : (750ULL * 1000ULL * 1000ULL);
  }
  static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
@@ -10,7 +57,7 @@
  }
  static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
  static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
-@@ -6314,8 +6315,59 @@ nmv2_ios_root_unlocked:
+@@ -6314,8 +6355,59 @@ nmv2_ios_root_unlocked:
              });
          }
  
@@ -81,80 +128,30 @@
      #[cfg(target_arch = "aarch64")]
      unsafe {
          if ptr.is_null() || len == 0 {
-@@ -306,10 +306,89 @@ fn arm64_clean_dcache_range(ptr: *const u8, len: usize) {
+@@ -306,10 +306,39 @@ fn arm64_clean_dcache_range(ptr: *const u8, len: usize) {
          const LINE: usize = 64;
          let start = (ptr as usize) & !(LINE - 1);
          let end = (ptr as usize).saturating_add(len);
 +        #[cfg(target_os = "macos")]
 +        {
 +            const PARALLEL_THRESHOLD: usize = 1024 * 1024;
-+            const CHUNKS: usize = 4;
 +            static DISABLE_PARALLEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 +            let disabled = *DISABLE_PARALLEL.get_or_init(|| {
 +                std::env::var("NM_DISABLE_PARALLEL_DCACHE").as_deref() == Ok("1")
 +            });
 +            if !disabled && end.saturating_sub(start) >= PARALLEL_THRESHOLD {
++                // Delegate dispatch_apply to ObjC++ compiled with -target arm64e so the
++                // block/callback pointer carries a valid ARM64e PAC signature (Rust's
++                // extern "C" fn pointer is unsigned for libdispatch's blraa/braa callout).
 +                unsafe extern "C" {
-+                    fn dispatch_get_global_queue(
-+                        identifier: isize,
-+                        flags: usize,
-+                    ) -> *mut core::ffi::c_void;
-+                    fn dispatch_apply_f(
-+                        iterations: usize,
-+                        queue: *mut core::ffi::c_void,
-+                        context: *mut core::ffi::c_void,
-+                        work: extern "C" fn(*mut core::ffi::c_void, usize),
-+                    );
++                    fn nm_v2_parallel_dcache_op(ptr: *const u8, len: usize, civac: u32);
 +                }
-+                struct DcacheCtx {
-+                    start: usize,
-+                    end: usize,
-+                    stride: usize,
-+                    civac: bool,
-+                }
-+                extern "C" fn dcache_worker(raw: *mut core::ffi::c_void, idx: usize) {
-+                    unsafe {
-+                        let ctx = &*(raw as *const DcacheCtx);
-+                        let s = ctx.start.saturating_add(idx.saturating_mul(ctx.stride));
-+                        let e = s.saturating_add(ctx.stride).min(ctx.end);
-+                        if s >= e {
-+                            return;
-+                        }
-+                        let mut cur = s;
-+                        if ctx.civac {
-+                            while cur < e {
-+                                core::arch::asm!("dc civac, {0}", in(reg) cur, options(nostack, preserves_flags));
-+                                cur = cur.saturating_add(64);
-+                            }
-+                        } else {
-+                            while cur < e {
-+                                core::arch::asm!("dc cvac, {0}", in(reg) cur, options(nostack, preserves_flags));
-+                                cur = cur.saturating_add(64);
-+                            }
-+                        }
-+                        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-+                    }
-+                }
-+                let queue = dispatch_get_global_queue(0x21 /* QOS_CLASS_USER_INTERACTIVE */, 0);
-+                if !queue.is_null() {
-+                    let total_bytes = end.saturating_sub(start);
-+                    let raw_stride = (total_bytes + CHUNKS - 1) / CHUNKS;
-+                    let stride = (raw_stride + LINE - 1) & !(LINE - 1);
-+                    let ctx = DcacheCtx {
-+                        start,
-+                        end,
-+                        stride,
-+                        civac: CIVAC,
-+                    };
-+                    dispatch_apply_f(
-+                        CHUNKS,
-+                        queue,
-+                        (&ctx as *const DcacheCtx).cast_mut().cast(),
-+                        dcache_worker,
-+                    );
-+                    core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-+                    return;
-+                }
++                nm_v2_parallel_dcache_op(
++                    start as *const u8,
++                    end.saturating_sub(start),
++                    u32::from(CIVAC),
++                );
++                return;
 +            }
 +        }
          let mut cur = start;
@@ -174,7 +171,7 @@
          }
          core::arch::asm!("dsb sy", options(nostack, preserves_flags));
      }
-@@ -319,27 +398,14 @@ fn arm64_clean_dcache_range(ptr: *const u8, len: usize) {
+@@ -319,27 +348,14 @@ fn arm64_clean_dcache_range(ptr: *const u8, len: usize) {
      }
  }
  
@@ -208,7 +205,7 @@
  }
  
  const PM4_RING_BYTES: usize = 4 * 1024 * 1024;
-@@ -408,6 +474,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+@@ -408,6 +424,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
      pub cpu_clean_count: u64,
      pub cpu_clean_bytes: u64,
      pub cpu_invalidate_count: u64,
@@ -216,7 +213,7 @@
      pub status_page_poll_hits: u64,
      pub status_page_wait_hits: u64,
      pub manifest_submit_count: u64,
-@@ -568,6 +635,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+@@ -568,6 +585,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
              cpu_clean_count: 0,
              cpu_clean_bytes: 0,
              cpu_invalidate_count: 0,
@@ -224,7 +221,7 @@
              status_page_poll_hits: 0,
              status_page_wait_hits: 0,
              manifest_submit_count: 0,
-@@ -2705,6 +2773,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+@@ -2705,6 +2723,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
          req: &ResourceAllocRequest,
      ) -> Result<NmResourceDescriptor, Self::Error> {
          self.last_failed_rollback_token = None;
@@ -232,7 +229,7 @@
          let page_sz = u64::from(ADRENO740_PAGE_BYTES);
          let align = u64::from(req.align_bytes.max(ADRENO740_PAGE_BYTES));
          if !align.is_power_of_two() {
-@@ -2727,11 +2796,14 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+@@ -2727,11 +2746,14 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                      bytes: aligned_sz,
                  };
                  let mut imp_rep = NativeAdrenoAbiBoAllocReply::default();
@@ -249,7 +246,7 @@
                  // Phase 3 Layer 2: Approve GMEM on imported IOSurfaces ONLY when 64B-stride &
                  // 16x4 fast-resolve padding are strictly satisfied (Mesa tu_clear_blit.cc:5765),
                  // preventing OOB DMA on tight unpadded surfaces (e.g. 3048x2032 stride=12192)
-@@ -2822,24 +2894,33 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+@@ -2822,24 +2844,33 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                      contiguous: 0,
                  };
                  let mut alloc_rep = NativeAdrenoAbiBoAllocReply::default();
@@ -288,7 +285,7 @@
                      Ok(v) => v,
                      Err(e) => {
                          self.cleanup_or_quarantine_alloc_bo(
-@@ -2956,6 +3037,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+@@ -2956,6 +2987,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
          let mut map_rep = NativeAdrenoAbiBoMapReply::default();
          const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
          const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
@@ -296,7 +293,7 @@
          let mut map_res = self
              .transport
              .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
-@@ -3059,6 +3141,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+@@ -3059,6 +3091,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                      .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
              }
          }

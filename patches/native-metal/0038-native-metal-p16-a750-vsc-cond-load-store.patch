@@ -1,0 +1,401 @@
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -245,6 +245,10 @@ public:
+     // IB1 words emitted so far across all segments. A record-only scratch writer (one segment,
+     // no preamble) uses it to mark word offsets inside a recorded GMEM draw body.
+     [[nodiscard]] uint32_t word_count() const { return static_cast<uint32_t>(batch_.words.size()); }
++    // Overwrite an already-emitted IB1 word (used to back-patch CP_COND_REG_EXEC DWORDS counts).
++    void patch_word(uint32_t idx, uint32_t value) {
++        if (idx < batch_.words.size()) batch_.words[idx] = value;
++    }
+ 
+     // Safe packet emission helpers (all bounds-checked against current segment budget).
+     NmEmitStatus emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count);
+@@ -430,7 +434,9 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+                                           const NmA740GmemTilePlan &plan,
+                                           const NmA740VscPlan &vsc,
+                                           uint64_t vsc_bo_va);
+-NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bool flush_lrz = false);
++NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
++                                        bool flush_lrz = false,
++                                        bool copy_vsc_state_to_scratch = false);
+ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   const NmRenderPassBeginPayload &rp,
+                                   const NmA740GmemTilePlan &plan,
+@@ -443,7 +449,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   const NmA740GmemClipRect *clip = nullptr,
+                                   const NmA740VscPlan *vsc = nullptr,
+                                   bool disable_sample_counter = false,
+-                                  const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
++                                  const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
++                                  bool cond_load = false);
+ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
+                                 const NmRenderPassBeginPayload &rp,
+                                 const NmA740GmemTilePlan &plan,
+@@ -457,7 +464,10 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+                                     const NmA740GmemClipRect *clip = nullptr,
+                                     bool hw_vsc_active = false,
+                                     bool disable_sample_counter = false,
+-                                    const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
++                                    const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
++                                    const NmA740VscPlan *cond_store_vsc = nullptr,
++                                    uint32_t cond_tx = 0u,
++                                    uint32_t cond_ty = 0u);
+ NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer);
+ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
+ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -169,6 +169,14 @@ bool fb_fetch_hw_vsc_disabled() {
+     return disabled;
+ }
+ 
++bool vsc_cond_ls_disabled() {
++    static const bool disabled = []() {
++        const char *env = std::getenv("NM_DISABLE_VSC_COND_LOAD_STORE");
++        return env && env[0] != '\0' && env[0] != '0';
++    }();
++    return disabled;
++}
++
+ bool vsc_gmem_tiled_1x_enabled() {
+     static const bool enabled = []() {
+         const char *env = std::getenv("NATIVE_METAL_VSC_GMEM_TILED_1X");
+@@ -3991,7 +3999,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         const bool vsc_tile_draw_fit =
+                             !pass_has_indirect_draw &&
+                             pass_draw_count <= 2048u &&
+-                            ((gmem_active_tiles >= 3u && pass_draw_count >= 4u) ||
++                            ((gmem_active_tiles >= 5u && pass_draw_count >= 1u) ||
++                             (gmem_active_tiles >= 3u && pass_draw_count >= 4u) ||
+                              (gmem_active_tiles == 2u && pass_draw_count >= 8u));
+                         const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&
+                             !body_batch.words.empty() &&
+@@ -4228,7 +4237,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             ? ((static_cast<uint64_t>(binning_body_batch.words.size()) + 15ULL) & ~15ULL)
+                             : 0ULL;
+                         const uint64_t vsc_overhead_dw = use_hw_vsc
+-                            ? (160ULL + tile_reset_dwords(tile_reset_mask) + static_cast<uint64_t>(gmem_active_tiles) * 24ULL)
++                            ? (192ULL + tile_reset_dwords(tile_reset_mask) + static_cast<uint64_t>(gmem_active_tiles) * 36ULL)
+                             : 0ULL;
+                         const uint64_t hoisted_fence_dw =
+                             (gmem_hoisted_wait_fence ? 24ULL : 0ULL) +
+@@ -4384,6 +4393,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             const bool run_hw_vsc = use_hw_vsc &&
+                                                     gmem_budget.use_ib2 && static_cast<uint32_t>(body_batch.words.size()) > 0u &&
+                                                     !binning_body_batch.words.empty();
++                            // P16: Skip GMEM tile LOAD+STORE when HW VSC reports zero visible
++                            // primitives in that tile (color-only LOAD+STORE, no OQ/resolve/DS).
++                            const bool run_vsc_cond_ls =
++                                run_hw_vsc &&
++                                !vsc_cond_ls_disabled() &&
++                                !gmem_has_oq &&
++                                resolve_mask == 0u &&
++                                rp.color_count == 1u &&
++                                !rp.has_depth_stencil &&
++                                rp.colors[0].pixel_format != NM_FMT_NONE &&
++                                rp.colors[0].load_action == NM_LOAD_ACTION_LOAD &&
++                                rp.colors[0].store_action == NM_STORE_ACTION_STORE;
+ 
+                             NmSysmemLrzState gmem_lrz_state{};
+                             int32_t gmem_lrz_slot = -1;
+@@ -4505,7 +4526,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 if (st != NM_EMIT_OK) return st;
+                                 st = writer.emit_ib2_call(bin_ib2_offset, bin_ib2_count);
+                                 if (st != NM_EMIT_OK) return st;
+-                                st = emit_gmem_binning_pass_end(writer, limits.vsc_bo_va, gmem_lrz_state.active);
++                                st = emit_gmem_binning_pass_end(writer, limits.vsc_bo_va,
++                                                                gmem_lrz_state.active,
++                                                                run_vsc_cond_ls);
+                                 if (st != NM_EMIT_OK) return st;
+ 
+                                 const uint64_t vp = g_hw_vsc_passes.fetch_add(1u, std::memory_order_relaxed) + 1u;
+@@ -4543,7 +4566,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                                               fb_desc_word_offset, gmem_fb_tex_count,
+                                                               !split_body_for_fb_load, tile_clip,
+                                                               run_hw_vsc ? &vsc_plan : nullptr,
+-                                                              gmem_has_oq, sep_stencil_ptr);
++                                                              gmem_has_oq, sep_stencil_ptr,
++                                                              run_vsc_cond_ls);
+                                     is_first_tile = false;
+                                     if (st != NM_EMIT_OK) return st;
+                                     if (split_body_for_fb_load) {
+@@ -4570,7 +4594,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         if (st != NM_EMIT_OK) return st;
+                                     }
+                                     st = emit_gmem_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask,
+-                                                                tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr);
++                                                                tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr,
++                                                                run_vsc_cond_ls ? &vsc_plan : nullptr, tx, ty);
+                                     if (st != NM_EMIT_OK) return st;
+                                 }
+                             }
+@@ -4630,12 +4655,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 pe.mrt = static_cast<uint16_t>(rp.color_count);
+                                 pe.tiles = static_cast<uint16_t>(std::min<uint32_t>(gmem_active_tiles, 65535u));
+                                 pe.flags = pack_rp_prof_flags(rp, run_hw_vsc, gmem_lrz_was_active);
++                                if (gmem_fb_tex_count > 0u) pe.flags |= (1u << 10);
++                                if (has_fb_fetch_barrier) pe.flags |= (1u << 11);
++                                if (raster_order_feedback) pe.flags |= (1u << 12);
++                                if (run_vsc_cond_ls) pe.flags |= (1u << 13);
+                                 pe.c0_fmt = rp.color_count > 0u ? rp.colors[0].pixel_format : 0u;
+                                 pe.ds_fmt = rp.has_depth_stencil ? rp.depth_stencil.pixel_format : 0u;
+                                 pe.ts_start_slot = prof_gmem_start;
+                                 pe.ts_end_slot = prof_gmem_end;
+                                 pe.barriers_before = t_prof.cur_barriers;
+                                 pe.fs_stats = gmem_pstate.prof_fs_stats;
++                                if (rp.color_count > 0u) {
++                                    pe.fs_stats = (pe.fs_stats & ~(0x3Fu << 26u)) |
++                                                  (static_cast<uint32_t>((rp.colors[0].va >> 16u) & 0x3Fu) << 26u);
++                                }
+                                 t_prof.cur_barriers = 0u;
+                                 t_prof.entries.push_back(pe);
+                             }
+@@ -4878,6 +4911,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         pe.ts_end_slot = UINT32_MAX;
+                         pe.barriers_before = t_prof.cur_barriers;
+                         t_prof.cur_barriers = 0u;
++                        if (rp.color_count > 0u) {
++                            cur_pass_state.prof_fs_stats =
++                                (cur_pass_state.prof_fs_stats & ~(0x3Fu << 26u)) |
++                                (static_cast<uint32_t>((rp.colors[0].va >> 16u) & 0x3Fu) << 26u);
++                        }
+                         t_prof.open_sysmem_idx = static_cast<int32_t>(t_prof.entries.size());
+                         t_prof.entries.push_back(pe);
+                     }
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -2256,7 +2256,8 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+     return writer.emit_context_reg_bunch(bin_wo, 2);
+ }
+ 
+-NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bool flush_lrz) {
++NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
++                                        bool flush_lrz, bool copy_vsc_state_to_scratch) {
+     if (vsc_bo_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
+ 
+     // 1. Disable draw-state groups so Tile #0 re-binds fresh full VS+FS state (Mesa fd6_gmem.cc:1044).
+@@ -2283,6 +2284,37 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bo
+     st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+     if (st != NM_EMIT_OK) return st;
+ 
++    // P16 (Mesa 85fda3b36405 tu_cmd_buffer.cc:3608-3659): Snapshot VSC_CHANNEL_VISIBILITY[0..31]
++    // to vsc_bo + 0x601000 and load into A7XX CP scratch memory for CP_REG_TEST(SOURCE_SCRATCH_MEM).
++    if (copy_vsc_state_to_scratch && writer.is_a750()) {
++        const uint64_t state_va = vsc_bo_va + NM_A740_VSC_STATE_OFFSET;
++        const auto r2m0 = CP_REG_TO_MEM_0(
++            .reg = REG_A6XX_VSC_CHANNEL_VISIBILITY(0),
++            .cnt = NM_A740_VSC_MAX_PIPES,
++        );
++        const uint32_t r2m_pkt[3] = {
++            static_cast<uint32_t>(r2m0.value),
++            static_cast<uint32_t>(state_va & 0xFFFFFFFFu),
++            static_cast<uint32_t>((state_va >> 32u) & 0xFFFFFFFFu),
++        };
++        st = writer.emit_pkt7(CP_REG_TO_MEM, r2m_pkt, 3);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        const auto m2s0 = CP_MEM_TO_SCRATCH_MEM_0(.cnt = NM_A740_VSC_MAX_PIPES);
++        const auto m2s1 = CP_MEM_TO_SCRATCH_MEM_1(.offset = 0u);
++        const uint32_t m2s_pkt[4] = {
++            static_cast<uint32_t>(m2s0.value),
++            static_cast<uint32_t>(m2s1.value),
++            static_cast<uint32_t>(state_va & 0xFFFFFFFFu),
++            static_cast<uint32_t>((state_va >> 32u) & 0xFFFFFFFFu),
++        };
++        st = writer.emit_pkt7(CP_MEM_TO_SCRATCH_MEM, m2s_pkt, 4);
++        if (st != NM_EMIT_OK) return st;
++    }
++
+     const uint32_t zero = 0u;
+     st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &zero, 1);
+     if (st != NM_EMIT_OK) return st;
+@@ -2294,6 +2326,54 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bo
+     return writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = true));
+ }
+ 
++// P16: Hardware-VSC empty-tile load/store skip (Mesa tu6_emit_cond_for_load_stores). CP_REG_TEST reads
++// the per-pipe tile visibility bit written by the binning pass; CP_COND_REG_EXEC(PRED_TEST) then skips
++// the following DWORDS when the tile has no visible primitive (LOAD+STORE of an untouched tile is a no-op).
++static void vsc_tile_pipe_slot(const NmA740GmemTilePlan &plan, const NmA740VscPlan &vsc,
++                               uint32_t tx, uint32_t ty, uint32_t &pipe_out, uint32_t &slot_out) {
++    const uint32_t px = tx / vsc.pipe_w;
++    const uint32_t py = ty / vsc.pipe_h;
++    pipe_out = py * vsc.pipe_count_x + px;
++    const uint32_t local_x = tx % vsc.pipe_w;
++    const uint32_t local_y = ty % vsc.pipe_h;
++    const uint32_t last_w = ((plan.tile_count_x - 1u) % vsc.pipe_w) + 1u;
++    const uint32_t pw = (px + 1u == vsc.pipe_count_x) ? last_w : vsc.pipe_w;
++    slot_out = local_y * pw + local_x;
++}
++
++static NmEmitStatus emit_vsc_tile_pred_and_cond_begin(IbWriter &writer, const NmA740GmemTilePlan &plan,
++                                                      const NmA740VscPlan &vsc, uint32_t tx, uint32_t ty,
++                                                      bool skip_wfm, uint32_t &patch_idx) {
++    uint32_t pipe = 0u, slot = 0u;
++    vsc_tile_pipe_slot(plan, vsc, tx, ty, pipe, slot);
++    // Exact Mesa 85fda3b36405 tu_cmd_buffer.cc:1478-1488: A7XX tests CP scratch memory populated
++    // by CP_MEM_TO_SCRATCH_MEM; A6XX tests REG_A6XX_VSC_CHANNEL_VISIBILITY(pipe) directly.
++    const uint32_t test_dw = writer.is_a750()
++        ? static_cast<uint32_t>(A6XX_CP_REG_TEST_0(
++              .scratch_mem_offset = pipe,
++              .source = SOURCE_SCRATCH_MEM,
++              .bit = slot,
++              .skip_wait_for_me = skip_wfm).value)
++        : static_cast<uint32_t>(A6XX_CP_REG_TEST_0(
++              .reg = REG_A6XX_VSC_CHANNEL_VISIBILITY(pipe),
++              .bit = slot,
++              .skip_wait_for_me = skip_wfm).value);
++    NmEmitStatus st = writer.emit_pkt7(CP_REG_TEST, &test_dw, 1);
++    if (st != NM_EMIT_OK) return st;
++    const uint32_t cond_dw[2] = {
++        static_cast<uint32_t>(CP_COND_REG_EXEC_0(.mode = PRED_TEST, .pred_bit = 0u).value),
++        0u,
++    };
++    st = writer.emit_pkt7(CP_COND_REG_EXEC, cond_dw, 2);
++    if (st != NM_EMIT_OK) return st;
++    patch_idx = writer.word_count() - 1u;
++    return NM_EMIT_OK;
++}
++
++static void emit_cond_end(IbWriter &writer, uint32_t patch_idx) {
++    writer.patch_word(patch_idx, writer.word_count() - (patch_idx + 1u));
++}
++
+ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   const NmRenderPassBeginPayload &rp,
+                                   const NmA740GmemTilePlan &plan,
+@@ -2306,7 +2386,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   const NmA740GmemClipRect *clip,
+                                   const NmA740VscPlan *vsc,
+                                   bool disable_sample_counter,
+-                                  const NmRenderPassAttachmentDesc *sep_stencil) {
++                                  const NmRenderPassAttachmentDesc *sep_stencil,
++                                  bool cond_load) {
+     GmemResolveRects rects{};
+     if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
+     const auto &mem = rects.mem;
+@@ -2467,6 +2548,17 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+     }
+ 
+     // 4a. Emit all BLIT_EVENT_LOAD operations first (regular LOAD + unaligned force_load preloads).
++    // P16: when every attachment is LOAD-only (no clears/preloads) and HW VSC visibility exists for this
++    // tile, skip the whole GMEM load for tiles with no visible primitive (their store is skipped too).
++    uint32_t cond_load_patch = 0u;
++    bool cond_load_open = false;
++    if (cond_load && vsc != nullptr && vsc->used_pipes > 0u && !has_any_clear && !any_preload_clear_conflict &&
++        rp.color_count == 1u && rp.colors[0].pixel_format != NM_FMT_NONE &&
++        rp.colors[0].load_action == NM_LOAD_ACTION_LOAD && !color_preload[0] && !rp.has_depth_stencil) {
++        st = emit_vsc_tile_pred_and_cond_begin(writer, plan, *vsc, tx, ty, false, cond_load_patch);
++        if (st != NM_EMIT_OK) return st;
++        cond_load_open = true;
++    }
+     bool emitted_load_group = false;
+     for (uint32_t i = 0; i < rp.color_count; ++i) {
+         const auto &ci = rp.colors[i];
+@@ -2578,10 +2670,13 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+         if (st != NM_EMIT_OK) return st;
+         st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+         if (st != NM_EMIT_OK) return st;
+-        if (emit_fb_fetch_load) {
+-            st = writer.emit_fs_tex_indirect_load(fb_fetch_desc_off, fb_fetch_tex_count);
+-            if (st != NM_EMIT_OK) return st;
+-        }
++    }
++    if (cond_load_open) {
++        emit_cond_end(writer, cond_load_patch);
++    }
++    if (fb_fetch_tex_count > 0u && emit_fb_fetch_load) {
++        st = writer.emit_fs_tex_indirect_load(fb_fetch_desc_off, fb_fetch_tex_count);
++        if (st != NM_EMIT_OK) return st;
+     }
+ 
+     if (disable_sample_counter) {
+@@ -2661,8 +2756,10 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+                                     const NmA740GmemClipRect *clip,
+                                     bool hw_vsc_active,
+                                     bool disable_sample_counter,
+-                                    const NmRenderPassAttachmentDesc *sep_stencil) {
+-    // MSAA resolves (BLIT_EVENT_STORE or store_cp_blit) write the whole render area of every tile;
++                                    const NmRenderPassAttachmentDesc *sep_stencil,
++                                    const NmA740VscPlan *cond_store_vsc,
++                                    uint32_t cond_tx,
++                                    uint32_t cond_ty) { (BLIT_EVENT_STORE or store_cp_blit) write the whole render area of every tile;
+     // a clipped pass loaded only the clip, so it cannot resolve.
+     if (clip != nullptr && resolve_mask != 0u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+     GmemResolveRects rects{};
+@@ -2704,6 +2801,20 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+     st = writer.emit_pkt7(CP_SET_MARKER, &m_resolve, 1);
+     if (st != NM_EMIT_OK) return st;
+ 
++    // P16: skip the whole tile store (BLIT_EVENT_STORE / cp_blit) when HW VSC saw no visible primitive in
++    // this tile (only requested for LOAD+STORE color-only passes, where an untouched tile is a no-op).
++    uint32_t cond_store_patch = 0u;
++    bool cond_store_open = false;
++    if (cond_store_vsc != nullptr && hw_vsc_active && cond_store_vsc->used_pipes > 0u &&
++        rp.color_count == 1u && !rp.has_depth_stencil && resolve_mask == 0u &&
++        rp.colors[0].pixel_format != NM_FMT_NONE &&
++        rp.colors[0].store_action == NM_STORE_ACTION_STORE) {
++        st = emit_vsc_tile_pred_and_cond_begin(writer, plan, *cond_store_vsc, cond_tx, cond_ty,
++                                               false, cond_store_patch);
++        if (st != NM_EMIT_OK) return st;
++        cond_store_open = true;
++    }
++
+     bool emitted_group1 = false;
+     bool need_group2_resolve = false;
+     uint32_t cp_blit_store_mask = 0u;
+@@ -2832,6 +2943,9 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+     }
+ 
+     // 3. WFI + RM6_BIN_RENDER_END (tu6_render_tile:3769-3771).
++    if (cond_store_open) {
++        emit_cond_end(writer, cond_store_patch);
++    }
+     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+     if (st != NM_EMIT_OK) return st;
+ 
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -613,6 +613,8 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
+             case CP_COND_WRITE5:
+             case CP_MEM_TO_SCRATCH_MEM:
+             case CP_BV_BR_COUNT_OPS:
++            case CP_REG_TEST:
++            case CP_COND_REG_EXEC:
+                 break;
+             case CP_EXEC_CS:
+             case CP_EXEC_CS_INDIRECT:
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -9423,10 +9423,11 @@ fn batch_commit_impl(
+                         let us = to_us(e.ts_start_slot, e.ts_end_slot);
+                         if us >= 100.0 || entries.len() <= 30 || prof_from_trigger {
+                             let kind_s = match e.kind {
+-                                1 => match e.flags & 3 {
+-                                    3 => "GMEM+VSC+LRZ",
+-                                    1 => "GMEM+VSC",
+-                                    2 => "GMEM+LRZ",
++                                1 => match (e.flags & 3, (e.flags & (1 << 13)) != 0) {
++                                    (3, _) => "GMEM+VSC+LRZ",
++                                    (1, true) => "GMEM+VC",
++                                    (1, false) => "GMEM+VSC",
++                                    (2, _) => "GMEM+LRZ",
+                                     _ => "GMEM",
+                                 },
+                                 2 => if (e.flags & 2) != 0 { "SYS+LRZ" } else { "SYSMEM" },
+@@ -9459,9 +9460,10 @@ fn batch_commit_impl(
+                             };
+                             let _ = writeln!(
+                                 report,
+-                                "  #{:02} {:8} {:4}x{:<4} mrt={} tiles={:<2} draws={:<4} c0=f{}/{}{}{} {} bar={} fl={}{}{}{} -> {:7.1} us",
++                                "  #{:02} {:8} {:4}x{:<4} mrt={} tiles={:<2} draws={:<4} c0=f{}/{}{}{} rt={:02x} {} bar={} fl={}{}{}{} -> {:7.1} us",
+                                 idx, kind_s, e.width, e.height, e.mrt, e.tiles, e.draws,
+                                 e.c0_fmt, c0_lay, if (e.flags & 256) != 0 { "L" } else { "" }, if (e.flags & 512) != 0 { "S" } else { "" },
++                                (e.fs_stats >> 26) & 0x3F,
+                                 ds_s, e.barriers_before,
+                                 if (e.flags & 1024) != 0 { "F" } else { "." },
+                                 if (e.flags & 2048) != 0 { "B" } else { "." },

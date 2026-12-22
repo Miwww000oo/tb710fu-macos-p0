@@ -1,0 +1,291 @@
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -425,6 +425,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     pub cpu_clean_bytes: u64,
+     pub cpu_invalidate_count: u64,
+     pub last_alloc_timings_us: [u64; 4],
++    pub last_free_timings_us: [u64; 3],
+     pub status_page_poll_hits: u64,
+     pub status_page_wait_hits: u64,
+     pub manifest_submit_count: u64,
+@@ -586,6 +587,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             cpu_clean_bytes: 0,
+             cpu_invalidate_count: 0,
+             last_alloc_timings_us: [0; 4],
++            last_free_timings_us: [0; 3],
+             status_page_poll_hits: 0,
+             status_page_wait_hits: 0,
+             manifest_submit_count: 0,
+@@ -1811,6 +1813,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+     }
+ 
+     pub fn free_bo(&mut self, token: NmResourceToken) -> Result<(), XnuAdrenoError> {
++        self.last_free_timings_us = [0; 3];
+         // Also support retrying a quarantined mid-alloc rollback BO via its minted token!
+         if let Some(q) = self
+             .quarantined_raw_bos
+@@ -1847,25 +1850,31 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         };
+         if let Some(tok) = cpu_token {
+             if let Some(ptr) = cpu_ptr {
++                let t_umcv = Instant::now();
+                 let _ = self.transport.unmap_cpu_view(tok, ptr);
++                self.last_free_timings_us[0] = t_umcv.elapsed().as_micros() as u64;
+             }
+             let unmap_req = NativeAdrenoAbiBoCpuUnmap {
+                 handle,
+                 token: tok,
+                 reserved: 0,
+             };
++            let t_ucm = Instant::now();
+             let _ = self
+                 .transport
+                 .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
++            self.last_free_timings_us[1] = t_ucm.elapsed().as_micros() as u64;
+             if let Some(bo) = self.bos.get_mut(&token.id) {
+                 bo.cpu_ptr = None;
+                 bo.cpu_token = None;
+             }
+         }
+         let free_req = NativeAdrenoAbiBoFree { handle };
++        let t_bf = Instant::now();
+         let free_res = self
+             .transport
+             .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut []);
++        self.last_free_timings_us[2] = t_bf.elapsed().as_micros() as u64;
+         // P1-2 & C2-P0.4: Check BO_FREE result BEFORE removing BO entry or recycling IOVA so a
+         // failed kernel free quarantines the VA range and retains the handle for retry.
+         free_res?;
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2541,7 +2541,17 @@ fn resource_destroy_impl(
+                     }
+                 }
+                 g.note_lrz_bo_freed(tok);
+-                if g.backend.free_bo(tok).is_err() {
++                let free_t0 = std::time::Instant::now();
++                let free_res = g.backend.free_bo(tok);
++                let free_us = free_t0.elapsed().as_micros() as u64;
++                if free_us >= 2_000 {
++                    let ft = g.backend.last_free_timings_us;
++                    nmv2_slow_log(format_args!(
++                        "free_bo total_us={} umcv={} ucm={} bf={} tok={}",
++                        free_us, ft[0], ft[1], ft[2], token_id
++                    ));
++                }
++                if free_res.is_err() {
+                     // C2-P0.4: Retain token in retry queue and propagate kernel BO_FREE failure.
+                     g.queue_failed_bo_free(tok);
+                     if track_ex_status {
+@@ -9085,37 +9095,186 @@ pub extern "C" fn nm_v2_wait_fence(
+                     }
+                 }
+                 if !hw_already_retired {
+-                    match backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
+-                        connect,
+-                        selector,
+-                        fence_value,
+-                        timeout_ns,
+-                    ) {
+-                        Ok(()) => {
+-                            if let Some(sp_ptr) = d.status_page_ptr {
+-                                if let Some((flags, submitted, global_retired, _)) =
+-                                    XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
++                    let status_poll_disabled = {
++                        static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                        *DISABLED.get_or_init(|| {
++                            std::env::var("NM_DISABLE_STATUS_POLL_WAIT")
++                                .map(|v| v == "1")
++                                .unwrap_or(false)
++                        })
++                    };
++                    let mut handled_by_poll = false;
++                    if !status_poll_disabled && timeout_ns > 0 && fence_value <= u32::MAX as u64 {
++                        if let Some(sp_ptr) = d.status_page_ptr {
++                            let f32v = fence_value as u32;
++                            if let Some((flags, submitted, _, _)) =
++                                XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
++                            {
++                                if (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
++                                    && (flags & backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE) != 0
++                                    && (submitted.wrapping_sub(f32v) as i32) >= 0
+                                 {
+-                                    if (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
+-                                        && (submitted.wrapping_sub(global_retired) as i32) >= 0
+-                                        && (global_retired.wrapping_sub(fence_value as u32) as i32) >= 0
+-                                    {
+-                                        hw_retired_u64 = u64::from(global_retired).max(fence_value);
++                                    // Avoid sleeping inside IOConnectCallStructMethod(WAIT_FENCE):
++                                    // XNU holds IOUserClient's lck_rw lock shared across externalMethod,
++                                    // which starves IOConnectMapMemory64 (mcv) and IOConnectUnmapMemory64
++                                    // (umcv) that require lck_rw_lock_exclusive (3.5-385ms stalls).
++                                    // The GPU completion IRQ + hangcheck continuously publish `STAT`.
++                                    let start = std::time::Instant::now();
++                                    let deadline = std::time::Duration::from_nanos(timeout_ns);
++                                    let mut last_zero_probe = start;
++                                    let mut probed_once = false;
++                                    let mut fallback_blocking = false;
++                                    loop {
++                                        if d.retired_fence.load(Ordering::Acquire) >= fence_value {
++                                            return NM_V2_OK;
++                                        }
++                                        let Some((fl, _sub, g_ret, max_r_ret)) =
++                                            XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
++                                        else {
++                                            fallback_blocking = true;
++                                            break;
++                                        };
++                                        if (fl & backend_xnu_adreno::abi::status_page::FLAG_POISONED) != 0 {
++                                            break;
++                                        }
++                                        if (fl & backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE) == 0 {
++                                            fallback_blocking = true;
++                                            break;
++                                        }
++                                        if (g_ret.wrapping_sub(f32v) as i32) >= 0 {
++                                            hw_already_retired = true;
++                                            hw_retired_u64 = u64::from(g_ret).max(fence_value);
++                                            handled_by_poll = true;
++                                            break;
++                                        }
++                                        if (max_r_ret.wrapping_sub(f32v) as i32) >= 0
++                                            && (!probed_once
++                                                || last_zero_probe.elapsed()
++                                                    >= std::time::Duration::from_micros(500))
++                                        {
++                                            probed_once = true;
++                                            last_zero_probe = std::time::Instant::now();
++                                            match backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
++                                                connect,
++                                                selector,
++                                                fence_value,
++                                                0,
++                                            ) {
++                                                Ok(()) => {
++                                                    if let Some((f2, s2, g2, _)) =
++                                                        XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
++                                                    {
++                                                        if (f2 & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
++                                                            && (s2.wrapping_sub(g2) as i32) >= 0
++                                                            && (g2.wrapping_sub(f32v) as i32) >= 0
++                                                        {
++                                                            hw_retired_u64 = u64::from(g2).max(fence_value);
++                                                        }
++                                                    }
++                                                    hw_already_retired = true;
++                                                    handled_by_poll = true;
++                                                    break;
++                                                }
++                                                Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
++                                                    if status == K_IORETURN_TIMEOUT => {}
++                                                Err(_) => {
++                                                    if let Ok(mut g) = d.inner.lock() {
++                                                        let _ = g.backend.poll_status();
++                                                        d.retired_fence.store(0, Ordering::Release);
++                                                    }
++                                                    return NM_V2_ERR_FAULT;
++                                                }
++                                            }
++                                        }
++                                        let elapsed = start.elapsed();
++                                        if elapsed >= deadline {
++                                            break;
++                                        }
++                                        let step_us = if elapsed < std::time::Duration::from_millis(2) {
++                                            100u64
++                                        } else if elapsed < std::time::Duration::from_millis(8) {
++                                            200u64
++                                        } else if elapsed < std::time::Duration::from_millis(32) {
++                                            400u64
++                                        } else {
++                                            1000u64
++                                        };
++                                        let rem = deadline.saturating_sub(elapsed);
++                                        std::thread::sleep(std::time::Duration::from_micros(step_us).min(rem));
++                                    }
++                                    if !handled_by_poll && !fallback_blocking {
++                                        // Poisoned or deadline reached: single non-blocking timeout=0 probe.
++                                        match backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
++                                            connect,
++                                            selector,
++                                            fence_value,
++                                            0,
++                                        ) {
++                                            Ok(()) => {
++                                                if let Some((f2, s2, g2, _)) =
++                                                    XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
++                                                {
++                                                    if (f2 & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
++                                                        && (s2.wrapping_sub(g2) as i32) >= 0
++                                                        && (g2.wrapping_sub(f32v) as i32) >= 0
++                                                    {
++                                                        hw_retired_u64 = u64::from(g2).max(fence_value);
++                                                    }
++                                                }
++                                                hw_already_retired = true;
++                                                handled_by_poll = true;
++                                            }
++                                            Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
++                                                if status == K_IORETURN_TIMEOUT =>
++                                            {
++                                                return NM_V2_ERR_TIMEOUT;
++                                            }
++                                            Err(_) => {
++                                                if let Ok(mut g) = d.inner.lock() {
++                                                    let _ = g.backend.poll_status();
++                                                    d.retired_fence.store(0, Ordering::Release);
++                                                }
++                                                return NM_V2_ERR_FAULT;
++                                            }
++                                        }
+                                     }
+                                 }
+                             }
+                         }
+-                        Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
+-                            if status == K_IORETURN_TIMEOUT =>
+-                        {
+-                            return NM_V2_ERR_TIMEOUT;
+-                        }
+-                        Err(_) => {
+-                            if let Ok(mut g) = d.inner.lock() {
+-                                let _ = g.backend.poll_status();
+-                                d.retired_fence.store(0, Ordering::Release);
++                    }
++                    if !handled_by_poll {
++                        match backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
++                            connect,
++                            selector,
++                            fence_value,
++                            timeout_ns,
++                        ) {
++                            Ok(()) => {
++                                if let Some(sp_ptr) = d.status_page_ptr {
++                                    if let Some((flags, submitted, global_retired, _)) =
++                                        XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
++                                    {
++                                        if (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
++                                            && (submitted.wrapping_sub(global_retired) as i32) >= 0
++                                            && (global_retired.wrapping_sub(fence_value as u32) as i32) >= 0
++                                        {
++                                            hw_retired_u64 = u64::from(global_retired).max(fence_value);
++                                        }
++                                    }
++                                }
++                            }
++                            Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
++                                if status == K_IORETURN_TIMEOUT =>
++                            {
++                                return NM_V2_ERR_TIMEOUT;
++                            }
++                            Err(_) => {
++                                if let Ok(mut g) = d.inner.lock() {
++                                    let _ = g.backend.poll_status();
++                                    d.retired_fence.store(0, Ordering::Release);
++                                }
++                                return NM_V2_ERR_FAULT;
+                             }
+-                            return NM_V2_ERR_FAULT;
+                         }
+                     }
+                 }

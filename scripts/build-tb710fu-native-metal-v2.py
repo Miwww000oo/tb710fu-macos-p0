@@ -75,6 +75,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0035-native-metal-p13-rw-coh-ios-stats.patch",
     "patches/native-metal/0036-native-metal-p14-prof-and-fb-unsc-guard.patch",
     "patches/native-metal/0037-native-metal-p15-fb-fetch-hw-vsc-and-pools.patch",
+    "patches/native-metal/0038-native-metal-p16-a750-vsc-cond-load-store.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

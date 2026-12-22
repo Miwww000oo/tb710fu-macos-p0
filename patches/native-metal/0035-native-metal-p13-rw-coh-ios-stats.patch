@@ -1,0 +1,115 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e03117b..604fe72 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -7499,10 +7499,14 @@ nmv2_ios_root_unlocked:
+                 rBud = self->_diagIoSurfaceRejBudget;
+                 [self->_ioSurfaceRootCond unlock];
+             }
++            uint64_t cohIosOk = 0ULL, cohIosFb = 0ULL;
++            if (self->_dev) {
++                (void)nm_v2_device_get_rw_coh_ios_stats(self->_dev, &cohIosOk, &cohIosFb);
++            }
+             os_log(nm_v2_os_log(),
+                    "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
+                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
+-                   "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu",
++                   "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu coh_ios=%llu/%llu",
+                    n,
+                    (unsigned long long)ps.gmem_emitted,
+                    (unsigned long long)ps.sysmem_emitted,
+@@ -7525,7 +7529,9 @@ nmv2_ios_root_unlocked:
+                    (unsigned long long)ncM,
+                    (unsigned long long)transH,
+                    (unsigned long long)transM,
+-                   (unsigned long long)slabA);
++                   (unsigned long long)slabA,
++                   (unsigned long long)cohIosOk,
++                   (unsigned long long)cohIosFb);
+         }
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 6fcb1ea..128fded 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -92,6 +92,7 @@ void nm_v2_device_destroy(NmV2Device *dev);
+ uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);
+ int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);
+ int32_t nm_v2_device_memory_stats(NmV2Device *dev, NmV2MemoryStats *out_stats);
++int32_t nm_v2_device_get_rw_coh_ios_stats(NmV2Device *dev, uint64_t *out_ok, uint64_t *out_fallback);
+ int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_snap);
+ int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
+ int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index a7808f5..1e88c85 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -486,6 +486,8 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     pub cpu_clean_count: u64,
+     pub cpu_clean_bytes: u64,
+     pub cpu_invalidate_count: u64,
++    pub rw_coh_ios_ok: u64,
++    pub rw_coh_ios_fallback: u64,
+     pub last_alloc_timings_us: [u64; 4],
+     pub last_free_timings_us: [u64; 3],
+     pub status_page_poll_hits: u64,
+@@ -648,6 +650,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             cpu_clean_count: 0,
+             cpu_clean_bytes: 0,
+             cpu_invalidate_count: 0,
++            rw_coh_ios_ok: 0,
++            rw_coh_ios_fallback: 0,
+             last_alloc_timings_us: [0; 4],
+             last_free_timings_us: [0; 3],
+             status_page_poll_hits: 0,
+@@ -3225,6 +3229,16 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+             }
+         }
+         self.last_alloc_timings_us[3] = t_bm.elapsed().as_micros() as u64;
++        if map_res.is_ok()
++            && want_rw_coherent_import
++            && req.kind == native_metal_schema::ResourceKind::ExternalIoSurface as u16
++        {
++            if effective_rw_coherent_import {
++                self.rw_coh_ios_ok = self.rw_coh_ios_ok.saturating_add(1);
++            } else {
++                self.rw_coh_ios_fallback = self.rw_coh_ios_fallback.saturating_add(1);
++            }
++        }
+         if let Err(e) = map_res {
+             self.cleanup_or_quarantine_alloc_bo(
+                 req.kind,
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index ad2ddf5..f0cde1f 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1323,6 +1323,28 @@ pub extern "C" fn nm_v2_device_memory_stats(
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_get_rw_coh_ios_stats(
++    dev: *mut NmV2Device,
++    out_ok: *mut u64,
++    out_fallback: *mut u64,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || out_ok.is_null() || out_fallback.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        unsafe {
++            *out_ok = g.backend.rw_coh_ios_ok;
++            *out_fallback = g.backend.rw_coh_ios_fallback;
++        }
++        NM_V2_OK
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_device_get_telemetry(
+     dev: *mut NmV2Device,

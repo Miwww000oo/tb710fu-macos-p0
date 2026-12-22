@@ -1,0 +1,158 @@
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index bf60308..3c69ff4 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3149,19 +3149,56 @@ impl CommandPlan {
+                 self.max_ib_relocs,
+             );
+         }
+-        // Draws per pass after fusion (an indirect draw counts its maximum draw count), for the
+-        // single-draw Load+Store SYSMEM routing below.
++        // Draws & scissor footprint per pass after fusion (an indirect draw counts its maximum
++        // draw count), for the Load+Store SYSMEM routing below.
+         let pass_draw_counts = &mut scratch.pass_draw_counts;
++        let pass_draw_footprints = &mut scratch.pass_draw_footprints;
+         {
+             let mut scan_pid: u32 = 0;
++            let mut scan_rt_w: u32 = 0;
++            let mut scan_rt_h: u32 = 0;
++            let mut scan_rt_area: u64 = 0;
++            let mut scan_scissor_area: u64 = 0;
+             for op in &self.ops {
+                 let draws = match op {
+-                    PlannedOp::BeginPass { pass_id, .. } => {
++                    PlannedOp::BeginPass { pass_id, desc, .. } => {
+                         scan_pid = *pass_id;
++                        if let Some(rp) = desc.map(|i| &self.arenas.pass_descs[i as usize]) {
++                            scan_rt_w = rp.render_width;
++                            scan_rt_h = rp.render_height;
++                            scan_rt_area = u64::from(scan_rt_w).saturating_mul(u64::from(scan_rt_h));
++                        } else {
++                            scan_rt_w = 0;
++                            scan_rt_h = 0;
++                            scan_rt_area = 0;
++                        }
++                        scan_scissor_area = scan_rt_area;
+                         continue;
+                     }
+                     PlannedOp::EndPass { .. } => {
+                         scan_pid = 0;
++                        scan_rt_w = 0;
++                        scan_rt_h = 0;
++                        scan_rt_area = 0;
++                        scan_scissor_area = 0;
++                        continue;
++                    }
++                    PlannedOp::SetViewportScissor {
++                        scissor,
++                        viewport_index,
++                        ..
++                    } => {
++                        if scan_pid != 0 && *viewport_index == 0 {
++                            let cw = scan_rt_w.saturating_sub(scissor.x).min(scissor.width);
++                            let ch = scan_rt_h.saturating_sub(scissor.y).min(scissor.height);
++                            scan_scissor_area = u64::from(cw).saturating_mul(u64::from(ch));
++                        }
++                        continue;
++                    }
++                    PlannedOp::SetViewportsScissors { .. } => {
++                        if scan_pid != 0 {
++                            scan_scissor_area = scan_rt_area;
++                        }
+                         continue;
+                     }
+                     PlannedOp::DrawPrimitivesIndirect { draw_count, .. }
+@@ -3174,7 +3211,12 @@ impl CommandPlan {
+                     if idx >= pass_draw_counts.len() {
+                         pass_draw_counts.resize(idx + 1, 0);
+                     }
++                    if idx >= pass_draw_footprints.len() {
++                        pass_draw_footprints.resize(idx + 1, 0);
++                    }
+                     pass_draw_counts[idx] = pass_draw_counts[idx].saturating_add(draws);
++                    pass_draw_footprints[idx] = pass_draw_footprints[idx]
++                        .saturating_add(scan_scissor_area.saturating_mul(u64::from(draws)));
+                 }
+             }
+         }
+@@ -4000,6 +4042,11 @@ impl CommandPlan {
+                                             tiles,
+                                             samples,
+                                             pass_draw_counts.get(pass_id as usize).copied().unwrap_or(0),
++                                            pass_draw_footprints
++                                                .get(pass_id as usize)
++                                                .copied()
++                                                .unwrap_or(0),
++                                            self.chip_id,
+                                         );
+                                     if (tiles > 1 && has_uav_write)
+                                         || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
+@@ -6851,6 +6898,7 @@ pub struct PrepareScratch {
+     hazards: HazardTracker,
+     pass_flags: Vec<u8>,
+     pass_draw_counts: Vec<u32>,
++    pass_draw_footprints: Vec<u64>,
+     pass_ds_read_only: Vec<bool>,
+     pass_depth_read_only: Vec<bool>,
+     pass_stencil_read_only: Vec<bool>,
+@@ -6885,6 +6933,8 @@ impl PrepareScratch {
+         self.pass_flags.resize(need_passes, 0);
+         self.pass_draw_counts.clear();
+         self.pass_draw_counts.resize(need_passes, 0);
++        self.pass_draw_footprints.clear();
++        self.pass_draw_footprints.resize(need_passes, 0);
+         self.pass_ds_read_only.clear();
+         self.pass_ds_read_only.resize(need_passes, false);
+         self.pass_depth_read_only.clear();
+@@ -7035,16 +7085,43 @@ fn single_draw_load_store_prefers_sysmem(
+     tiles: u32,
+     samples: u32,
+     draw_count: u32,
++    draw_footprint: u64,
++    chip_id: u32,
+ ) -> bool {
+     use native_metal_schema::{attachment_flags, ImageLayout};
+-    // Multi-tile Linear Load+Store single-RT passes (e.g. WindowServer's 3000x2120
+-    // scanout composite with 2..16 quads) pay full-screen GMEM load + store DDR
+-    // traffic plus VSC binning (~1.5ms + 51 MiB/frame) with no UBWC compression.
+-    // Direct SYSMEM writes through UCHE/L2 without touching unmodified pixels.
+-    let is_linear_multi_tile_ui = c0_layout == ImageLayout::Linear as u16
+-        && tiles > 1
+-        && draw_count >= 1
+-        && draw_count <= 16;
++    // P13: On Adreno 750, live bench_p13g proved multi-tile LINEAR Load+Store passes with
++    // >=2 full-screen / >=25%-coverage draws run 2.75x-4.77x FASTER in GMEM+HW-VSC than
++    // SYSMEM (e.g. 3200x2000 d=16 blend: 17.97 ms SYSMEM vs 3.77 ms HW-VSC; cov=25%:
++    // 4.59 ms vs 1.67 ms; opaque d=16: 10.78 ms vs 3.68 ms), while tiny sub-rect passes
++    // (cov=6% d=16 = 0.96 screens < 2 screens) remain faster in SYSMEM (1.30 vs 2.12 ms).
++    // Kill switch: NM_LINEAR_LDST_SYSMEM_MAX_DRAWS=16 restores the legacy cutoff.
++    static LINEAR_LDST_ENV_MAX: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++    let env_max = *LINEAR_LDST_ENV_MAX.get_or_init(|| {
++        std::env::var("NM_LINEAR_LDST_SYSMEM_MAX_DRAWS")
++            .ok()
++            .and_then(|v| v.parse::<u32>().ok())
++            .filter(|&v| v >= 1 && v <= 512)
++    });
++    let rt_area = u64::from(rp.render_width).saturating_mul(u64::from(rp.render_height));
++    let is_a750 = chip_id == native_metal_schema::ADRENO750_CHIP_ID;
++    let is_linear_multi_tile_ui = if let Some(max_d) = env_max {
++        c0_layout == ImageLayout::Linear as u16
++            && tiles > 1
++            && draw_count >= 1
++            && draw_count <= max_d
++    } else if is_a750 {
++        c0_layout == ImageLayout::Linear as u16
++            && tiles > 1
++            && draw_count >= 1
++            && draw_count <= 16
++            && rt_area > 0
++            && draw_footprint < rt_area.saturating_mul(2)
++    } else {
++        c0_layout == ImageLayout::Linear as u16
++            && tiles > 1
++            && draw_count >= 1
++            && draw_count <= 16
++    };
+     if samples != 1 || (draw_count != 1 && !is_linear_multi_tile_ui) {
+         return false;
+     }

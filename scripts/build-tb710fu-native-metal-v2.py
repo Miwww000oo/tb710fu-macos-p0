@@ -70,6 +70,9 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0030-native-metal-p10-skip-user-cvac-imported.patch",
     "patches/native-metal/0031-native-metal-p11-a750-linear-gmem-min-draws.patch",
     "patches/native-metal/0032-native-metal-p12-ws-rw-coherent-iosurface.patch",
+    "patches/native-metal/0033-native-metal-p13-a750-linear-ldst-gmem.patch",
+    "patches/native-metal/0034-native-metal-p13-a750-fb-fetch-gmem.patch",
+    "patches/native-metal/0035-native-metal-p13-rw-coh-ios-stats.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

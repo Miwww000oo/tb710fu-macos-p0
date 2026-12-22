@@ -73,6 +73,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0033-native-metal-p13-a750-linear-ldst-gmem.patch",
     "patches/native-metal/0034-native-metal-p13-a750-fb-fetch-gmem.patch",
     "patches/native-metal/0035-native-metal-p13-rw-coh-ios-stats.patch",
+    "patches/native-metal/0036-native-metal-p14-prof-and-fb-unsc-guard.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

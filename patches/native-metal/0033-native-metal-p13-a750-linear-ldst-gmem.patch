@@ -1,5 +1,3 @@
-diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
-index bf60308..3c69ff4 100644
 --- a/rust/metal-plan/src/batch_builder.rs
 +++ b/rust/metal-plan/src/batch_builder.rs
 @@ -3149,19 +3149,56 @@ impl CommandPlan {

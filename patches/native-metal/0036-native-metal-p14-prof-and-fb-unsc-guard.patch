@@ -1,0 +1,906 @@
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -179,6 +179,25 @@ void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
+ uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
+ void nm_pm4_a740_reset_pass_emit_stats(void);
+ 
++typedef struct NmPm4FbShapeEntry {
++    uint16_t width;
++    uint16_t height;
++    uint8_t layout;
++    uint8_t is_gmem;
++    uint8_t all_sub_scis;
++    uint8_t reserved;
++    uint16_t fmt;
++    uint16_t tiles;
++    uint32_t passes;
++    uint64_t draws_sum;
++    uint64_t bars_sum;
++    uint64_t fp_x10_sum;
++} NmPm4FbShapeEntry;
++
++uint32_t nm_pm4_a740_take_fb_shape_stats(NmPm4FbShapeEntry *out_entries,
++                                         uint32_t max_entries,
++                                         uint64_t *out_total_draws);
++
+ /* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
+ typedef struct NmPm4PassProfileEntry {
+     uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE, 4=BLIT */
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -59,6 +59,85 @@ std::atomic<uint64_t> g_pm4_gmem_emitted{0};
+ std::atomic<uint64_t> g_pm4_sysmem_emitted{0};
+ std::atomic<uint64_t> g_pm4_a740_high_tile_demoted{0};
+ std::atomic<uint64_t> g_pm4_msaa_gmem_emitted{0};
++std::atomic<uint64_t> g_pm4_total_draws{0};
++
++struct FbShapeBucket {
++    uint64_t key = 0u;
++    uint16_t width = 0u;
++    uint16_t height = 0u;
++    uint8_t layout = 0u;
++    uint8_t is_gmem = 0u;
++    uint8_t all_sub_scis = 0u;
++    uint8_t valid = 0u;
++    uint16_t fmt = 0u;
++    uint16_t tiles = 0u;
++    uint32_t passes = 0u;
++    uint64_t draws_sum = 0u;
++    uint64_t bars_sum = 0u;
++    uint64_t fp_x10_sum = 0u;
++};
++
++constexpr size_t kFbShapeSlots = 24u;
++std::atomic_flag g_fb_shape_lock = ATOMIC_FLAG_INIT;
++FbShapeBucket g_fb_shape_slots[kFbShapeSlots]{};
++
++void record_fb_shape(uint32_t w, uint32_t h, uint32_t layout, uint32_t fmt, uint32_t tiles,
++                     bool is_gmem, bool all_sub_scis, uint32_t draws, uint32_t bars, uint32_t fp_x10) {
++    const uint16_t kw = static_cast<uint16_t>(w > 65535u ? 65535u : w);
++    const uint16_t kh = static_cast<uint16_t>(h > 65535u ? 65535u : h);
++    const uint8_t kl = static_cast<uint8_t>(layout & 0xFFu);
++    const uint8_t kg = is_gmem ? 1u : 0u;
++    const uint8_t ks = all_sub_scis ? 1u : 0u;
++    const uint16_t kf = static_cast<uint16_t>(fmt & 0xFFFFu);
++    const uint16_t kt = static_cast<uint16_t>(tiles > 65535u ? 65535u : tiles);
++    const uint64_t key = (static_cast<uint64_t>(kw) << 48) |
++                         (static_cast<uint64_t>(kh) << 32) |
++                         (static_cast<uint64_t>(kf) << 16) |
++                         (static_cast<uint64_t>(kl) << 8) |
++                         (static_cast<uint64_t>(kt & 0x3Fu) << 2) |
++                         (static_cast<uint64_t>(kg) << 1) |
++                         static_cast<uint64_t>(ks);
++    if (g_fb_shape_lock.test_and_set(std::memory_order_acquire)) {
++        return;
++    }
++    size_t free_idx = kFbShapeSlots;
++    size_t min_idx = 0u;
++    uint32_t min_passes = UINT32_MAX;
++    for (size_t i = 0u; i < kFbShapeSlots; ++i) {
++        auto &s = g_fb_shape_slots[i];
++        if (s.valid && s.key == key) {
++            s.passes += 1u;
++            s.draws_sum += draws;
++            s.bars_sum += bars;
++            s.fp_x10_sum += fp_x10;
++            g_fb_shape_lock.clear(std::memory_order_release);
++            return;
++        }
++        if (!s.valid && free_idx == kFbShapeSlots) free_idx = i;
++        if (s.passes < min_passes) {
++            min_passes = s.passes;
++            min_idx = i;
++        }
++    }
++    const size_t dst = (free_idx < kFbShapeSlots) ? free_idx : min_idx;
++    if (free_idx < kFbShapeSlots) {
++        auto &s = g_fb_shape_slots[dst];
++        s.key = key;
++        s.width = kw;
++        s.height = kh;
++        s.layout = kl;
++        s.is_gmem = kg;
++        s.all_sub_scis = ks;
++        s.valid = 1u;
++        s.fmt = kf;
++        s.tiles = kt;
++        s.passes = 1u;
++        s.draws_sum = draws;
++        s.bars_sum = bars;
++        s.fp_x10_sum = fp_x10;
++    }
++    g_fb_shape_lock.clear(std::memory_order_release);
++}
+ 
+ void atomic_update_max(std::atomic<uint64_t> &slot, uint64_t val) {
+     uint64_t cur = slot.load(std::memory_order_relaxed);
+@@ -3659,6 +3738,56 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             const char *e = std::getenv("NM_DISABLE_A750_FB_GMEM");
+                             return e && e[0] != '\0' && e[0] != '0';
+                         }();
++                        // P14: Record exact FB-fetch scissor coverage shape + guard unscissored draws.
++                        bool fb_shape_all_sub_scis = true;
++                        uint32_t fb_shape_fp_x10 = 0u;
++                        bool fb_shape_scanned = false;
++                        auto scan_fb_shape = [&]() {
++                            if (fb_shape_scanned) return;
++                            fb_shape_scanned = true;
++                            const uint64_t area = static_cast<uint64_t>(rp.render_width) * rp.render_height;
++                            if (area == 0u) {
++                                fb_shape_all_sub_scis = false;
++                                return;
++                            }
++                            uint64_t footprint = 0u, scissor = area;
++                            bool cur_sub_scis = false;
++                            bool saw_draw = false;
++                            bool saw_unscissored = false;
++                            for (uint32_t j = ci + 1u; j < cur_end_ci; ++j) {
++                                const auto &c = commands[j];
++                                if (c.opcode == NM_CMD_SET_VIEWPORT_SCISSOR &&
++                                    c.payload_bytes == sizeof(NmViewportScissorPayload)) {
++                                    NmViewportScissorPayload vp{};
++                                    std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vp));
++                                    if (vp.viewport_index == 0u && vp.viewport_count <= 1u) {
++                                        const uint32_t max_w = (vp.scissor_x < rp.render_width) ? (rp.render_width - vp.scissor_x) : 0u;
++                                        const uint32_t max_h = (vp.scissor_y < rp.render_height) ? (rp.render_height - vp.scissor_y) : 0u;
++                                        scissor = static_cast<uint64_t>(std::min(vp.scissor_w, max_w)) *
++                                                  std::min(vp.scissor_h, max_h);
++                                        cur_sub_scis = (scissor < area);
++                                    } else {
++                                        scissor = area;
++                                        cur_sub_scis = false;
++                                    }
++                                } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES ||
++                                           c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
++                                    const bool indexed = c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES;
++                                    const uint32_t count = indexed ? static_cast<uint32_t>(c.inline_args[2])
++                                                                   : static_cast<uint32_t>(c.inline_args[1] >> 32);
++                                    const uint32_t instances = indexed ? static_cast<uint32_t>(c.inline_args[2] >> 32)
++                                                                       : static_cast<uint32_t>(c.inline_args[2]);
++                                    if (count && instances) {
++                                        saw_draw = true;
++                                        footprint += scissor;
++                                        if (!cur_sub_scis) saw_unscissored = true;
++                                    }
++                                }
++                            }
++                            fb_shape_all_sub_scis = saw_draw && !saw_unscissored;
++                            const uint64_t fp10 = (footprint * 10ULL) / area;
++                            fb_shape_fp_x10 = static_cast<uint32_t>(fp10 > 9999u ? 9999u : fp10);
++                        };
+                         auto prefer_a750_fb_fetch_gmem = [&]() -> bool {
+                             if (sDisableA750FbGmem ||
+                                 limits.chip_id != NM_ADRENO750_CHIP_ID || !limits.enable_gmem_ib2 ||
+@@ -3694,6 +3823,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 return false;
+ 
+                             uint64_t footprint = 0, scissor = area, vertices = 0;
++                            bool cur_sub_scis = false, saw_draw = false, has_unsc_draw = false;
+                             for (uint32_t j = ci + 1u; j < cur_end_ci; ++j) {
+                                 const auto &c = commands[j];
+                                 if (c.opcode == NM_CMD_SET_VIEWPORT_SCISSOR) {
+@@ -3705,6 +3835,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     const uint32_t max_h = (vp.scissor_y < rp.render_height) ? (rp.render_height - vp.scissor_y) : 0u;
+                                     scissor = static_cast<uint64_t>(std::min(vp.scissor_w, max_w)) *
+                                               std::min(vp.scissor_h, max_h);
++                                    cur_sub_scis = (scissor < area);
+                                 } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES ||
+                                            c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
+                                     const bool indexed = c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES;
+@@ -3714,12 +3845,27 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                                                        : static_cast<uint32_t>(c.inline_args[2]);
+                                     vertices += static_cast<uint64_t>(count) * instances;
+                                     if (vertices > 65536u) return false;
+-                                    if (count && instances) footprint += scissor;
++                                    if (count && instances) {
++                                        saw_draw = true;
++                                        footprint += scissor;
++                                        if (!cur_sub_scis) has_unsc_draw = true;
++                                    }
+                                 } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+                                            c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+                                     return false;
+                                 }
+                             }
++                            static const uint32_t sUnscMinDraws = []() -> uint32_t {
++                                const char *e = std::getenv("NM_A750_FB_GMEM_UNSC_MIN_DRAWS");
++                                if (e && e[0] != '\0') {
++                                    const long v = std::strtol(e, nullptr, 10);
++                                    if (v >= 1 && v <= 512) return static_cast<uint32_t>(v);
++                                }
++                                return 16u;
++                            }();
++                            if ((!saw_draw || has_unsc_draw) && pass_draw_count < sUnscMinDraws) {
++                                return false;
++                            }
+                             return footprint >= area * (is_linear_rgba8 ? 2u : 4u);
+                         };
+                         // Pre-VSC FB-fetch cost guard (`nm04a`): without HW VSC tile-visibility
+@@ -4086,6 +4232,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         if (fb_fetch_pre_vsc_demote && can_fallback_to_sysmem(rp)) {
+                             fallback_sysmem = true;
+                             g_fb_guard_sysmem_demoted.fetch_add(1u, std::memory_order_relaxed);
++                            scan_fb_shape();
++                            record_fb_shape(rp.render_width, rp.render_height,
++                                            rp.color_count ? rp.colors[0].layout : 0u,
++                                            rp.color_count ? rp.colors[0].pixel_format : 0u,
++                                            gmem_active_tiles, false, fb_shape_all_sub_scis,
++                                            pass_draw_count, fb_fetch_barrier_count, fb_shape_fp_x10);
+                         } else if (high_tile_pre_vsc_demote && can_fallback_to_sysmem(rp)) {
+                             if (a740_high_tile_color_demote && !base_high_tile_demote) {
+                                 batch_a740_high_tile_demoted += 1ULL;
+@@ -4164,8 +4316,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         }
+ 
+                         if (!fallback_sysmem) {
++                            g_pm4_total_draws.fetch_add(pass_draw_count, std::memory_order_relaxed);
+                             if (is_fb_fetch_pass) {
+                                 g_fb_guard_gmem_kept.fetch_add(1u, std::memory_order_relaxed);
++                                scan_fb_shape();
++                                record_fb_shape(rp.render_width, rp.render_height,
++                                                rp.color_count ? rp.colors[0].layout : 0u,
++                                                rp.color_count ? rp.colors[0].pixel_format : 0u,
++                                                gmem_active_tiles, true, fb_shape_all_sub_scis,
++                                                pass_draw_count, fb_fetch_barrier_count, fb_shape_fp_x10);
+                             }
+                             st = writer.begin_pass(pass_id, cur_unsplittable);
+                             if (st != NM_EMIT_OK) return st;
+@@ -4970,14 +5129,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+             case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: {
+-                if (t_prof.armed && t_prof.open_sysmem_idx >= 0 &&
+-                    static_cast<size_t>(t_prof.open_sysmem_idx) < t_prof.entries.size() &&
+-                    (cmd.opcode == NM_CMD_DRAW_PRIMITIVES ||
+-                     cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+-                     cmd.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+-                     cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT)) {
+-                    auto &d = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)].draws;
+-                    if (d < 65535u) d++;
++                if (cmd.opcode == NM_CMD_DRAW_PRIMITIVES ||
++                    cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
++                    cmd.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
++                    cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
++                    g_pm4_total_draws.fetch_add(1u, std::memory_order_relaxed);
++                    if (t_prof.armed && t_prof.open_sysmem_idx >= 0 &&
++                        static_cast<size_t>(t_prof.open_sysmem_idx) < t_prof.entries.size()) {
++                        auto &d = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)].draws;
++                        if (d < 65535u) d++;
++                    }
+                 }
+                 st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);
+                 if (st != NM_EMIT_OK) return st;
+@@ -7705,6 +7866,52 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
+     nm::pm4::g_pm4_msaa_gmem_emitted.store(0ULL, std::memory_order_relaxed);
+ }
+ 
++uint32_t nm_pm4_a740_take_fb_shape_stats(NmPm4FbShapeEntry *out_entries,
++                                         uint32_t max_entries,
++                                         uint64_t *out_total_draws) {
++    if (out_total_draws) {
++        *out_total_draws = nm::pm4::g_pm4_total_draws.exchange(0ULL, std::memory_order_relaxed);
++    }
++    if (!out_entries || max_entries == 0u) return 0u;
++    while (nm::pm4::g_fb_shape_lock.test_and_set(std::memory_order_acquire)) {
++    }
++    uint32_t n = 0u;
++    for (size_t i = 0u; i < nm::pm4::kFbShapeSlots; ++i) {
++        auto &s = nm::pm4::g_fb_shape_slots[i];
++        if (!s.valid) continue;
++        if (n < max_entries) {
++            NmPm4FbShapeEntry &e = out_entries[n++];
++            e.width = s.width;
++            e.height = s.height;
++            e.layout = s.layout;
++            e.is_gmem = s.is_gmem;
++            e.all_sub_scis = s.all_sub_scis;
++            e.reserved = 0u;
++            e.fmt = s.fmt;
++            e.tiles = s.tiles;
++            e.passes = s.passes;
++            e.draws_sum = s.draws_sum;
++            e.bars_sum = s.bars_sum;
++            e.fp_x10_sum = s.fp_x10_sum;
++        }
++        s = nm::pm4::FbShapeBucket{};
++    }
++    nm::pm4::g_fb_shape_lock.clear(std::memory_order_release);
++    // Selection-sort top entries by pass count descending (<= 24 items, zero extra headers).
++    for (uint32_t i = 0u; i < n; ++i) {
++        uint32_t best = i;
++        for (uint32_t j = i + 1u; j < n; ++j) {
++            if (out_entries[j].passes > out_entries[best].passes) best = j;
++        }
++        if (best != i) {
++            const NmPm4FbShapeEntry tmp = out_entries[i];
++            out_entries[i] = out_entries[best];
++            out_entries[best] = tmp;
++        }
++    }
++    return n;
++}
++
+ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
+                                   uint32_t *opcode_out) {
+     const auto &f = nm::pm4::g_emit_fail_site;
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -7470,9 +7470,15 @@ nmv2_ios_root_unlocked:
+         cpuTagDisabled = (env && env[0] == '1');
+     });
+     static std::atomic<uint32_t> sPassEmitLogSubmits{0u};
++    static std::atomic<uint64_t> sLastPassEmitNs{0ULL};
+     auto logPassEmitPeriodic = [self]() {
+         const uint32_t n = sPassEmitLogSubmits.fetch_add(1u, std::memory_order_relaxed) + 1u;
+         if (n == 16u || n == 64u || (n & 255u) == 0u) {
++            const uint64_t nowNs = nm_v2_uptime_ns();
++            const uint64_t prevNs = sLastPassEmitNs.exchange(nowNs, std::memory_order_relaxed);
++            const uint64_t wallMs = (prevNs != 0ULL && nowNs >= prevNs) ? ((nowNs - prevNs) / 1000000ULL) : 0ULL;
++            const uint32_t winN = (n == 16u) ? 16u : ((n == 64u) ? 48u : 256u);
++            const double fps = (wallMs > 0ULL) ? (1000.0 * (double)winN / (double)wallMs) : 0.0;
+             NmPm4PassEmitStats ps{};
+             NmPm4FbGuardStats fb{};
+             nm_pm4_a740_get_pass_emit_stats(&ps);
+@@ -7500,9 +7506,14 @@ nmv2_ios_root_unlocked:
+                 [self->_ioSurfaceRootCond unlock];
+             }
+             uint64_t cohIosOk = 0ULL, cohIosFb = 0ULL;
++            NmV2CommitProf cp{};
+             if (self->_dev) {
+                 (void)nm_v2_device_get_rw_coh_ios_stats(self->_dev, &cohIosOk, &cohIosFb);
++                (void)nm_v2_device_take_commit_prof(self->_dev, &cp);
+             }
++            uint64_t winDraws = 0ULL;
++            NmPm4FbShapeEntry shapes[6]{};
++            const uint32_t shapeN = nm_pm4_a740_take_fb_shape_stats(shapes, 6u, &winDraws);
+             os_log(nm_v2_os_log(),
+                    "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
+                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
+@@ -7532,6 +7543,57 @@ nmv2_ios_root_unlocked:
+                    (unsigned long long)slabA,
+                    (unsigned long long)cohIosOk,
+                    (unsigned long long)cohIosFb);
++            const uint64_t cDiv = cp.commits ? cp.commits : 1ULL;
++            const uint64_t wfDiv = cp.wf_cnt ? cp.wf_cnt : 1ULL;
++            const uint64_t alDiv = cp.al_cnt ? cp.al_cnt : 1ULL;
++            const uint64_t frDiv = cp.fr_cnt ? cp.fr_cnt : 1ULL;
++            os_log(nm_v2_os_log(),
++                   "nmv2-prof n=%u wall=%llums fps=%.1f p1w=%llu/%llu prep=%llu/%llu ser=%llu/%llu emit=%llu/%llu "
++                   "p3w=%llu/%llu cln=%llu sub=%llu/%llu wf=%llu:%llu/%llu al=%llu:%llu/%llu fr=%llu:%llu/%llu "
++                   "fused=%llu draws=%llu ldst=%llu/%llu/%llu/%llu",
++                   winN,
++                   (unsigned long long)wallMs,
++                   fps,
++                   (unsigned long long)(cp.p1w_sum_us / cDiv), (unsigned long long)cp.p1w_max_us,
++                   (unsigned long long)(cp.prep_sum_us / cDiv), (unsigned long long)cp.prep_max_us,
++                   (unsigned long long)(cp.ser_sum_us / cDiv), (unsigned long long)cp.ser_max_us,
++                   (unsigned long long)(cp.emit_sum_us / cDiv), (unsigned long long)cp.emit_max_us,
++                   (unsigned long long)(cp.p3w_sum_us / cDiv), (unsigned long long)cp.p3w_max_us,
++                   (unsigned long long)(cp.cln_sum_us / cDiv),
++                   (unsigned long long)(cp.sub_sum_us / cDiv), (unsigned long long)cp.sub_max_us,
++                   (unsigned long long)cp.wf_cnt, (unsigned long long)(cp.wf_sum_us / wfDiv), (unsigned long long)cp.wf_max_us,
++                   (unsigned long long)cp.al_cnt, (unsigned long long)(cp.al_sum_us / alDiv), (unsigned long long)cp.al_max_us,
++                   (unsigned long long)cp.fr_cnt, (unsigned long long)(cp.fr_sum_us / frDiv), (unsigned long long)cp.fr_max_us,
++                   (unsigned long long)cp.gmem_fused_sum,
++                   (unsigned long long)winDraws,
++                   (unsigned long long)cp.ldst_gmem_sc,
++                   (unsigned long long)cp.ldst_gmem_unsc,
++                   (unsigned long long)cp.ldst_sys_sc,
++                   (unsigned long long)cp.ldst_sys_unsc);
++            if (shapeN > 0u) {
++                char sbuf[512];
++                int spos = 0;
++                for (uint32_t si = 0u; si < shapeN && spos < (int)sizeof(sbuf) - 1; ++si) {
++                    const auto &sh = shapes[si];
++                    const uint32_t sp = sh.passes ? sh.passes : 1u;
++                    const uint64_t avgFp10 = sh.fp_x10_sum / sp;
++                    spos += std::snprintf(
++                        sbuf + spos,
++                        sizeof(sbuf) - (size_t)spos,
++                        "%s%c %ux%u L%u f%u t%u n=%u d=%llu b=%llu sc=%u fp=%llu.%llu",
++                        si ? " | " : "",
++                        sh.is_gmem ? 'G' : 'S',
++                        (unsigned)sh.width, (unsigned)sh.height,
++                        (unsigned)sh.layout, (unsigned)sh.fmt,
++                        (unsigned)sh.tiles, (unsigned)sh.passes,
++                        (unsigned long long)(sh.draws_sum / sp),
++                        (unsigned long long)(sh.bars_sum / sp),
++                        (unsigned)sh.all_sub_scis,
++                        (unsigned long long)(avgFp10 / 10ULL),
++                        (unsigned long long)(avgFp10 % 10ULL));
++                }
++                os_log(nm_v2_os_log(), "nmv2-fb-shape %{public}s", sbuf);
++            }
+         }
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -92,7 +92,39 @@ void nm_v2_device_destroy(NmV2Device *dev);
+ uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);
+ int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);
+ int32_t nm_v2_device_memory_stats(NmV2Device *dev, NmV2MemoryStats *out_stats);
++typedef struct NmV2CommitProf {
++    uint64_t commits;
++    uint64_t p1w_sum_us;
++    uint64_t p1w_max_us;
++    uint64_t prep_sum_us;
++    uint64_t prep_max_us;
++    uint64_t ser_sum_us;
++    uint64_t ser_max_us;
++    uint64_t emit_sum_us;
++    uint64_t emit_max_us;
++    uint64_t p3w_sum_us;
++    uint64_t p3w_max_us;
++    uint64_t cln_sum_us;
++    uint64_t sub_sum_us;
++    uint64_t sub_max_us;
++    uint64_t wf_cnt;
++    uint64_t wf_sum_us;
++    uint64_t wf_max_us;
++    uint64_t al_cnt;
++    uint64_t al_sum_us;
++    uint64_t al_max_us;
++    uint64_t fr_cnt;
++    uint64_t fr_sum_us;
++    uint64_t fr_max_us;
++    uint64_t gmem_fused_sum;
++    uint64_t ldst_gmem_sc;
++    uint64_t ldst_gmem_unsc;
++    uint64_t ldst_sys_sc;
++    uint64_t ldst_sys_unsc;
++} NmV2CommitProf;
++
+ int32_t nm_v2_device_get_rw_coh_ios_stats(NmV2Device *dev, uint64_t *out_ok, uint64_t *out_fallback);
++int32_t nm_v2_device_take_commit_prof(NmV2Device *dev, NmV2CommitProf *out_prof);
+ int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_snap);
+ int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
+ int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3153,12 +3153,14 @@ impl CommandPlan {
+         // draw count), for the Load+Store SYSMEM routing below.
+         let pass_draw_counts = &mut scratch.pass_draw_counts;
+         let pass_draw_footprints = &mut scratch.pass_draw_footprints;
++        let pass_has_unscissored = &mut scratch.pass_has_unscissored;
+         {
+             let mut scan_pid: u32 = 0;
+             let mut scan_rt_w: u32 = 0;
+             let mut scan_rt_h: u32 = 0;
+             let mut scan_rt_area: u64 = 0;
+             let mut scan_scissor_area: u64 = 0;
++            let mut scan_has_sub_scis: bool = false;
+             for op in &self.ops {
+                 let draws = match op {
+                     PlannedOp::BeginPass { pass_id, desc, .. } => {
+@@ -3173,6 +3175,7 @@ impl CommandPlan {
+                             scan_rt_area = 0;
+                         }
+                         scan_scissor_area = scan_rt_area;
++                        scan_has_sub_scis = false;
+                         continue;
+                     }
+                     PlannedOp::EndPass { .. } => {
+@@ -3181,6 +3184,7 @@ impl CommandPlan {
+                         scan_rt_h = 0;
+                         scan_rt_area = 0;
+                         scan_scissor_area = 0;
++                        scan_has_sub_scis = false;
+                         continue;
+                     }
+                     PlannedOp::SetViewportScissor {
+@@ -3192,12 +3196,14 @@ impl CommandPlan {
+                             let cw = scan_rt_w.saturating_sub(scissor.x).min(scissor.width);
+                             let ch = scan_rt_h.saturating_sub(scissor.y).min(scissor.height);
+                             scan_scissor_area = u64::from(cw).saturating_mul(u64::from(ch));
++                            scan_has_sub_scis = scan_rt_area > 0 && scan_scissor_area < scan_rt_area;
+                         }
+                         continue;
+                     }
+                     PlannedOp::SetViewportsScissors { .. } => {
+                         if scan_pid != 0 {
+                             scan_scissor_area = scan_rt_area;
++                            scan_has_sub_scis = false;
+                         }
+                         continue;
+                     }
+@@ -3214,9 +3220,15 @@ impl CommandPlan {
+                     if idx >= pass_draw_footprints.len() {
+                         pass_draw_footprints.resize(idx + 1, 0);
+                     }
++                    if idx >= pass_has_unscissored.len() {
++                        pass_has_unscissored.resize(idx + 1, false);
++                    }
+                     pass_draw_counts[idx] = pass_draw_counts[idx].saturating_add(draws);
+                     pass_draw_footprints[idx] = pass_draw_footprints[idx]
+                         .saturating_add(scan_scissor_area.saturating_mul(u64::from(draws)));
++                    if draws > 0 && !scan_has_sub_scis {
++                        pass_has_unscissored[idx] = true;
++                    }
+                 }
+             }
+         }
+@@ -4031,6 +4043,8 @@ impl CommandPlan {
+                                 } => {
+                                     let tiles = rp.render_width.div_ceil(bin_width.max(1))
+                                         * rp.render_height.div_ceil(bin_height.max(1));
++                                    let p_draws = pass_draw_counts.get(pass_id as usize).copied().unwrap_or(0);
++                                    let p_unsc = pass_has_unscissored.get(pass_id as usize).copied().unwrap_or(true);
+                                     let single_draw_load_store = !has_fb_fetch_barrier
+                                         && array_len <= 1
+                                         && !sysmem_illegal_ds
+@@ -4041,13 +4055,33 @@ impl CommandPlan {
+                                             pl.colors[0].layout,
+                                             tiles,
+                                             samples,
+-                                            pass_draw_counts.get(pass_id as usize).copied().unwrap_or(0),
++                                            p_draws,
+                                             pass_draw_footprints
+                                                 .get(pass_id as usize)
+                                                 .copied()
+                                                 .unwrap_or(0),
+                                             self.chip_id,
+                                         );
++                                    if pl.colors[0].layout == ImageLayout::Linear as u16
++                                        && tiles > 1
++                                        && p_draws >= 2
++                                        && p_draws <= 16
++                                        && !has_fb_fetch_barrier
++                                        && samples == 1
++                                        && array_len <= 1
++                                    {
++                                        if single_draw_load_store {
++                                            if p_unsc {
++                                                LDST_SYS_UNSC.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
++                                            } else {
++                                                LDST_SYS_SC.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
++                                            }
++                                        } else if p_unsc {
++                                            LDST_GMEM_UNSC.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
++                                        } else {
++                                            LDST_GMEM_SC.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
++                                        }
++                                    }
+                                     if (tiles > 1 && has_uav_write)
+                                         || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
+                                             && !sysmem_illegal_ds)
+@@ -6899,6 +6933,7 @@ pub struct PrepareScratch {
+     pass_flags: Vec<u8>,
+     pass_draw_counts: Vec<u32>,
+     pass_draw_footprints: Vec<u64>,
++    pass_has_unscissored: Vec<bool>,
+     pass_ds_read_only: Vec<bool>,
+     pass_depth_read_only: Vec<bool>,
+     pass_stencil_read_only: Vec<bool>,
+@@ -6935,6 +6970,8 @@ impl PrepareScratch {
+         self.pass_draw_counts.resize(need_passes, 0);
+         self.pass_draw_footprints.clear();
+         self.pass_draw_footprints.resize(need_passes, 0);
++        self.pass_has_unscissored.clear();
++        self.pass_has_unscissored.resize(need_passes, false);
+         self.pass_ds_read_only.clear();
+         self.pass_ds_read_only.resize(need_passes, false);
+         self.pass_depth_read_only.clear();
+@@ -7078,6 +7115,21 @@ pub struct BatchTelemetryStats {
+     pub cache_invalidate_bytes: u64,
+ }
+ 
++static LDST_GMEM_SC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++static LDST_GMEM_UNSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++static LDST_SYS_SC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++static LDST_SYS_UNSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++
++pub fn take_linear_ldst_stats() -> [u64; 4] {
++    use core::sync::atomic::Ordering::Relaxed;
++    [
++        LDST_GMEM_SC.swap(0, Relaxed),
++        LDST_GMEM_UNSC.swap(0, Relaxed),
++        LDST_SYS_SC.swap(0, Relaxed),
++        LDST_SYS_UNSC.swap(0, Relaxed),
++    ]
++}
++
+ fn single_draw_load_store_prefers_sysmem(
+     rp: &RenderPassDescriptor,
+     ds_desc: &NmRenderPassAttachmentDesc,
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -685,6 +685,8 @@ impl DeviceInner {
+         let free_t0 = std::time::Instant::now();
+         let free_res = self.backend.free_bo(tok);
+         let free_us = free_t0.elapsed().as_micros() as u64;
++        FREE_BO_LOCKED_CNT.fetch_add(1, Ordering::Relaxed);
++        prof_add_sample(&FREE_BO_LOCKED_SUM_US, &FREE_BO_LOCKED_MAX_US, free_us);
+         if free_us >= 2_000 {
+             let ft = self.backend.last_free_timings_us;
+             nmv2_slow_log(format_args!(
+@@ -916,6 +918,8 @@ fn execute_unlocked_frees_outside_lock(
+             let (free_res, timings) =
+                 backend_xnu_adreno::execute_raw_bo_free(connect, selector, &mut item.raw);
+             let total_us = t0.elapsed().as_micros() as u64;
++            dev.commit_prof.fr_cnt.fetch_add(1, Ordering::Relaxed);
++            prof_add_sample(&dev.commit_prof.fr_sum_us, &dev.commit_prof.fr_max_us, total_us);
+             if total_us >= 2_000 {
+                 nmv2_slow_log(format_args!(
+                     "free_bo total_us={} umcv={} ucm={} bf={} tok={} unlocked=1",
+@@ -979,9 +983,93 @@ pub struct NmV2Device {
+     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
+     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+     lrz_tracker: Mutex<NmPm4LrzTracker>,
++    /// Optional per-window profiling counters (reset on read by `nm_v2_device_take_commit_prof`).
++    commit_prof: CommitWindowProf,
+     inner: Mutex<DeviceInner>,
+ }
+ 
++#[derive(Default)]
++struct CommitWindowProf {
++    commits: AtomicU64,
++    p1w_sum_us: AtomicU64,
++    p1w_max_us: AtomicU64,
++    prep_sum_us: AtomicU64,
++    prep_max_us: AtomicU64,
++    ser_sum_us: AtomicU64,
++    ser_max_us: AtomicU64,
++    emit_sum_us: AtomicU64,
++    emit_max_us: AtomicU64,
++    p3w_sum_us: AtomicU64,
++    p3w_max_us: AtomicU64,
++    cln_sum_us: AtomicU64,
++    sub_sum_us: AtomicU64,
++    sub_max_us: AtomicU64,
++    wf_cnt: AtomicU64,
++    wf_sum_us: AtomicU64,
++    wf_max_us: AtomicU64,
++    al_cnt: AtomicU64,
++    al_sum_us: AtomicU64,
++    al_max_us: AtomicU64,
++    fr_cnt: AtomicU64,
++    fr_sum_us: AtomicU64,
++    fr_max_us: AtomicU64,
++    gmem_fused_sum: AtomicU64,
++}
++
++#[inline]
++fn prof_update_max(slot: &AtomicU64, val: u64) {
++    let mut cur = slot.load(Ordering::Relaxed);
++    while val > cur {
++        match slot.compare_exchange_weak(cur, val, Ordering::Relaxed, Ordering::Relaxed) {
++            Ok(_) => break,
++            Err(actual) => cur = actual,
++        }
++    }
++}
++
++#[inline]
++fn prof_add_sample(sum: &AtomicU64, max: &AtomicU64, val_us: u64) {
++    sum.fetch_add(val_us, Ordering::Relaxed);
++    prof_update_max(max, val_us);
++}
++
++static FREE_BO_LOCKED_CNT: AtomicU64 = AtomicU64::new(0);
++static FREE_BO_LOCKED_SUM_US: AtomicU64 = AtomicU64::new(0);
++static FREE_BO_LOCKED_MAX_US: AtomicU64 = AtomicU64::new(0);
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++pub struct NmV2CommitProf {
++    pub commits: u64,
++    pub p1w_sum_us: u64,
++    pub p1w_max_us: u64,
++    pub prep_sum_us: u64,
++    pub prep_max_us: u64,
++    pub ser_sum_us: u64,
++    pub ser_max_us: u64,
++    pub emit_sum_us: u64,
++    pub emit_max_us: u64,
++    pub p3w_sum_us: u64,
++    pub p3w_max_us: u64,
++    pub cln_sum_us: u64,
++    pub sub_sum_us: u64,
++    pub sub_max_us: u64,
++    pub wf_cnt: u64,
++    pub wf_sum_us: u64,
++    pub wf_max_us: u64,
++    pub al_cnt: u64,
++    pub al_sum_us: u64,
++    pub al_max_us: u64,
++    pub fr_cnt: u64,
++    pub fr_sum_us: u64,
++    pub fr_max_us: u64,
++    pub gmem_fused_sum: u64,
++    pub ldst_gmem_sc: u64,
++    pub ldst_gmem_unsc: u64,
++    pub ldst_sys_sc: u64,
++    pub ldst_sys_unsc: u64,
++}
++
+ impl NmV2Device {
+     fn drain_pending_cpu_writes(&self, g: &mut DeviceInner) {
+         let toks = {
+@@ -1120,6 +1208,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         pending_cpu_writes: Mutex::new(Vec::with_capacity(64)),
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
++        commit_prof: CommitWindowProf::default(),
+         inner: Mutex::new(DeviceInner {
+             backend,
+             registry,
+@@ -1345,6 +1434,60 @@ pub extern "C" fn nm_v2_device_get_rw_coh_ios_stats(
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_take_commit_prof(
++    dev: *mut NmV2Device,
++    out_prof: *mut NmV2CommitProf,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || out_prof.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let p = &d.commit_prof;
++        let ldst = metal_plan::take_linear_ldst_stats();
++        let lfr_cnt = FREE_BO_LOCKED_CNT.swap(0, Ordering::Relaxed);
++        let lfr_sum = FREE_BO_LOCKED_SUM_US.swap(0, Ordering::Relaxed);
++        let lfr_max = FREE_BO_LOCKED_MAX_US.swap(0, Ordering::Relaxed);
++        let ufr_cnt = p.fr_cnt.swap(0, Ordering::Relaxed);
++        let ufr_sum = p.fr_sum_us.swap(0, Ordering::Relaxed);
++        let ufr_max = p.fr_max_us.swap(0, Ordering::Relaxed);
++        unsafe {
++            *out_prof = NmV2CommitProf {
++                commits: p.commits.swap(0, Ordering::Relaxed),
++                p1w_sum_us: p.p1w_sum_us.swap(0, Ordering::Relaxed),
++                p1w_max_us: p.p1w_max_us.swap(0, Ordering::Relaxed),
++                prep_sum_us: p.prep_sum_us.swap(0, Ordering::Relaxed),
++                prep_max_us: p.prep_max_us.swap(0, Ordering::Relaxed),
++                ser_sum_us: p.ser_sum_us.swap(0, Ordering::Relaxed),
++                ser_max_us: p.ser_max_us.swap(0, Ordering::Relaxed),
++                emit_sum_us: p.emit_sum_us.swap(0, Ordering::Relaxed),
++                emit_max_us: p.emit_max_us.swap(0, Ordering::Relaxed),
++                p3w_sum_us: p.p3w_sum_us.swap(0, Ordering::Relaxed),
++                p3w_max_us: p.p3w_max_us.swap(0, Ordering::Relaxed),
++                cln_sum_us: p.cln_sum_us.swap(0, Ordering::Relaxed),
++                sub_sum_us: p.sub_sum_us.swap(0, Ordering::Relaxed),
++                sub_max_us: p.sub_max_us.swap(0, Ordering::Relaxed),
++                wf_cnt: p.wf_cnt.swap(0, Ordering::Relaxed),
++                wf_sum_us: p.wf_sum_us.swap(0, Ordering::Relaxed),
++                wf_max_us: p.wf_max_us.swap(0, Ordering::Relaxed),
++                al_cnt: p.al_cnt.swap(0, Ordering::Relaxed),
++                al_sum_us: p.al_sum_us.swap(0, Ordering::Relaxed),
++                al_max_us: p.al_max_us.swap(0, Ordering::Relaxed),
++                fr_cnt: lfr_cnt.saturating_add(ufr_cnt),
++                fr_sum_us: lfr_sum.saturating_add(ufr_sum),
++                fr_max_us: lfr_max.max(ufr_max),
++                gmem_fused_sum: p.gmem_fused_sum.swap(0, Ordering::Relaxed),
++                ldst_gmem_sc: ldst[0],
++                ldst_gmem_unsc: ldst[1],
++                ldst_sys_sc: ldst[2],
++                ldst_sys_unsc: ldst[3],
++            };
++        }
++        NM_V2_OK
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_device_get_telemetry(
+     dev: *mut NmV2Device,
+@@ -1992,6 +2135,8 @@ fn resource_alloc_impl(
+         };
+     }
+     let alloc_total_ns = alloc_wait_t0.elapsed().as_nanos() as u64;
++    d.commit_prof.al_cnt.fetch_add(1, Ordering::Relaxed);
++    prof_add_sample(&d.commit_prof.al_sum_us, &d.commit_prof.al_max_us, alloc_total_ns / 1000);
+     if alloc_total_ns >= 5_000_000 || alloc_kernel_ns >= 2_000_000 {
+         let bt = g.backend.last_alloc_timings_us;
+         nmv2_slow_log(format_args!(
+@@ -8125,7 +8270,7 @@ fn batch_commit_impl(
+         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
+         let oq_scratch = taken_plan.oq_scratch();
+         let p1_wait_t0 = std::time::Instant::now();
+-        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_trigger_path) = {
++        let (p1_wait_us, p1_prep_us, as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_trigger_path) = {
+             let Ok(mut g) = d.inner.lock() else {
+                 return NM_V2_ERR_FAULT;
+             };
+@@ -8135,6 +8280,7 @@ fn batch_commit_impl(
+             g.last_error.clear();
+             let as_gen = g.backend.address_space_generation();
+             let prepared_vecs = g.checkout_prepared_vecs();
++            let p1_prep_t0 = std::time::Instant::now();
+             let prepared_res = {
+                 let DeviceInner {
+                     ref registry,
+@@ -8159,6 +8305,7 @@ fn batch_commit_impl(
+                 prepare_scratch.managed_root_ids.clear();
+                 res
+             };
++            let p1_prep_ns = p1_prep_t0.elapsed().as_nanos() as u64;
+             // The prepared batch owns everything it needs; keep the plan's buffers for the next batch.
+             g.checkin_plan(taken_plan);
+             let prepared = match prepared_res {
+@@ -8383,7 +8530,7 @@ fn batch_commit_impl(
+                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
+             }
+             let wire_buf = g.checkout_wire_buf();
+-            (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_trigger_path)
++            (p1_wait_ns / 1000, p1_prep_ns / 1000, as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_trigger_path)
+         };
+         struct LrzCommitPin<'a> {
+             inner: &'a std::sync::Mutex<DeviceInner>,
+@@ -8419,6 +8566,7 @@ fn batch_commit_impl(
+         // Phase 2 (UNLOCKED): Serialize wire batch AND emit A740/A750 PM4 IB segments via C++
+         // `pm4-a740` completely outside `d.inner.lock()` so concurrent worker threads
+         // (`resource_alloc`, `wait_fence`, `prepare_cpu_read`) are never stalled!
++        let p2_ser_t0 = std::time::Instant::now();
+         let (mut frozen, recycled_vecs) = match prepared.serialize_inprocess_into(wire_buf) {
+             Ok(pair) => pair,
+             Err(e) => {
+@@ -8428,6 +8576,9 @@ fn batch_commit_impl(
+                 return NM_V2_ERR_PLAN;
+             }
+         };
++        let p2_ser_us = p2_ser_t0.elapsed().as_micros() as u64;
++        #[allow(unused_mut)]
++        let mut p2_emit_us: u64 = 0;
+ 
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         struct BorrowedPm4Guard(NmPm4SegmentedResult);
+@@ -8517,6 +8668,7 @@ fn batch_commit_impl(
+             if prof_ts_va != 0 {
+                 unsafe { nm_pm4_a740_profile_arm(prof_ts_va, 2048); }
+             }
++            let p2_emit_t0 = std::time::Instant::now();
+             let rc = unsafe {
+                 if let Some(ref oq) = oq_cfg {
+                     nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
+@@ -8537,6 +8689,7 @@ fn batch_commit_impl(
+                     )
+                 }
+             };
++            p2_emit_us = p2_emit_t0.elapsed().as_micros() as u64;
+             if rc != 0 {
+                 let pm4_detail = unsafe {
+                     let p = nm_pm4_a740_last_error_detail();
+@@ -9186,6 +9339,18 @@ fn batch_commit_impl(
+         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
+         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
+         let p3_phase_ns = p3_phase_t0.elapsed().as_nanos() as u64;
++        {
++            let cp = &d.commit_prof;
++            cp.commits.fetch_add(1, Ordering::Relaxed);
++            prof_add_sample(&cp.p1w_sum_us, &cp.p1w_max_us, p1_wait_us);
++            prof_add_sample(&cp.prep_sum_us, &cp.prep_max_us, p1_prep_us);
++            prof_add_sample(&cp.ser_sum_us, &cp.ser_max_us, p2_ser_us);
++            prof_add_sample(&cp.emit_sum_us, &cp.emit_max_us, p2_emit_us);
++            prof_add_sample(&cp.p3w_sum_us, &cp.p3w_max_us, p3_wait_ns / 1000);
++            cp.cln_sum_us.fetch_add(p3_clean_ns / 1000, Ordering::Relaxed);
++            prof_add_sample(&cp.sub_sum_us, &cp.sub_max_us, p3_submit_ns / 1000);
++            cp.gmem_fused_sum.fetch_add(frozen.telemetry.gmem_fused_pass_count, Ordering::Relaxed);
++        }
+         if p3_phase_ns >= 5_000_000 || p3_wait_ns >= 5_000_000 {
+             nmv2_slow_log(format_args!(
+                 "commit3 phase_us={} wait_us={} drain_us={} clean_us={} submit_us={} batch_id={} cmds={} clean_kb={} clean_n={} kskip_kb={} kskip_n={}",
+@@ -9377,6 +9542,21 @@ pub extern "C" fn nm_v2_wait_fence(
+                     }
+                 }
+                 if !hw_already_retired {
++                    struct WfTimer<'a> {
++                        prof: &'a CommitWindowProf,
++                        t0: std::time::Instant,
++                    }
++                    impl Drop for WfTimer<'_> {
++                        fn drop(&mut self) {
++                            let us = self.t0.elapsed().as_micros() as u64;
++                            self.prof.wf_cnt.fetch_add(1, Ordering::Relaxed);
++                            prof_add_sample(&self.prof.wf_sum_us, &self.prof.wf_max_us, us);
++                        }
++                    }
++                    let _wf_timer = WfTimer {
++                        prof: &d.commit_prof,
++                        t0: std::time::Instant::now(),
++                    };
+                     let status_poll_disabled = {
+                         static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                         *DISABLED.get_or_init(|| {

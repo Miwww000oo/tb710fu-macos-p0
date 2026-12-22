@@ -66,6 +66,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0026-native-metal-p6-lockless-pso-arenas.patch",
     "patches/native-metal/0027-native-metal-p7-async-ios-destroy.patch",
     "patches/native-metal/0028-native-metal-p8-wait-fence-status-poll.patch",
+    "patches/native-metal/0029-native-metal-p9-unlocked-bo-free.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

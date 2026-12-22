@@ -1,0 +1,95 @@
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -670,6 +670,29 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         self.status_page.is_some() && self.status_epoch_valid
+     }
+ 
++    /// P10: Whether the kernel unconditionally cleans non-coherent host-imported BOs via its
++    /// direct physical aperture (`publishForDevice` / `phystokv`) on `BO_MAP` and on every
++    /// `SUBMIT` / `SUBMIT_MANIFEST` / `SUBMIT_MANIFEST_FLEX` where `cpu_tag` is `0` or changed.
++    /// Skipping redundant userspace `dc cvac` avoids cross-process `vm_fault` storms on
++    /// initially-unmapped `IOSurface` user VAs (4-24 ms inside `d.inner`).
++    /// Kill switch: `NM_FORCE_USER_IMPORT_DCACHE=1`.
++    pub fn kernel_cleans_imported_on_submit(&self) -> bool {
++        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        {
++            static FORCE_USER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++            let force_user = *FORCE_USER.get_or_init(|| {
++                std::env::var("NM_FORCE_USER_IMPORT_DCACHE")
++                    .map(|v| !v.is_empty() && v != "0")
++                    .unwrap_or(false)
++            });
++            !force_user
++        }
++        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        {
++            false
++        }
++    }
++
+     /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
+     /// (clamped to `[0, bo.size_bytes]`) for a CPU-modified BO (e.g., `didModifyRange:` on a
+     /// 16 MiB Sodium Managed NoCopy VBO modifying 4 KiB -> 64 `dc cvac` instead of 262,144!).
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -8711,6 +8711,9 @@ fn batch_commit_impl(
+         let p3_clean_bytes_0 = g.backend.cpu_clean_bytes;
+         let p3_clean_count_0 = g.backend.cpu_clean_count;
+         let p3_clean_t0 = std::time::Instant::now();
++        let mut p3_kskip_count: u64 = 0;
++        let mut p3_kskip_bytes: u64 = 0;
++        let kernel_cleans_imports = g.backend.kernel_cleans_imported_on_submit();
+         let mut clean_err: Option<(NmResourceToken, _)> = None;
+         for &(root_tok, managed_info) in &clean_roots {
+             let (clean_res, cleaned_bytes) = if let Some((_, sz_bytes)) = managed_info {
+@@ -8721,6 +8724,30 @@ fn batch_commit_impl(
+                     ),
+                     _ => (g.backend.make_gpu_visible(root_tok), sz_bytes),
+                 }
++            } else if kernel_cleans_imports
++                && (g.managed_roots_phase3.is_empty()
++                    || !g.managed_roots_phase3.contains(&root_tok.id))
++            {
++                let imp_bytes = g.registry.get_live(root_tok).ok().and_then(|m| {
++                    let d = m.descriptor;
++                    if d.visibility.coherency_mode
++                        == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32
++                        && (d.visibility.capability_flags
++                            & native_metal_schema::visibility_flags::EXTERNAL_SHARED)
++                            != 0
++                    {
++                        Some(d.gpu_addr.size_bytes)
++                    } else {
++                        None
++                    }
++                });
++                if let Some(sz) = imp_bytes {
++                    p3_kskip_count = p3_kskip_count.saturating_add(1);
++                    p3_kskip_bytes = p3_kskip_bytes.saturating_add(sz);
++                    (Ok(()), 0)
++                } else {
++                    (g.backend.make_gpu_visible(root_tok), 0)
++                }
+             } else {
+                 (g.backend.make_gpu_visible(root_tok), 0)
+             };
+@@ -9139,7 +9166,7 @@ fn batch_commit_impl(
+         let p3_phase_ns = p3_phase_t0.elapsed().as_nanos() as u64;
+         if p3_phase_ns >= 5_000_000 || p3_wait_ns >= 5_000_000 {
+             nmv2_slow_log(format_args!(
+-                "commit3 phase_us={} wait_us={} drain_us={} clean_us={} submit_us={} batch_id={} cmds={} clean_kb={} clean_n={}",
++                "commit3 phase_us={} wait_us={} drain_us={} clean_us={} submit_us={} batch_id={} cmds={} clean_kb={} clean_n={} kskip_kb={} kskip_n={}",
+                 p3_phase_ns / 1000,
+                 p3_wait_ns / 1000,
+                 p3_drain_ns / 1000,
+@@ -9148,7 +9175,9 @@ fn batch_commit_impl(
+                 next_id,
+                 frozen.command_count,
+                 p3_clean_bytes_delta / 1024,
+-                p3_clean_count_delta
++                p3_clean_count_delta,
++                p3_kskip_bytes / 1024,
++                p3_kskip_count
+             ));
+         }
+         let prof_submit_id = g.telemetry.submit_count;

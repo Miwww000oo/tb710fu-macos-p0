@@ -1,0 +1,21 @@
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -954,7 +954,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             if let Ok(exe) = std::env::current_exe() {
+                 if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
+                     if Self::is_compositor_exe_name(name) {
+-                        return false;
++                        // P12: Allow WindowServer/backboardd WB-IS RW IOSurface imports when the
++                        // kernel grants `IMPORT_RW_COHERENT` (kcivac_v4 + NativeLegacyDisplay
++                        // already cleans scanout surfaces to PoC via `native_legacy_clean_direct_descriptor`).
++                        // Older kernels reject WB-IS with kIOReturnBadArgument and fall back cleanly.
++                        // Kill switch: NM_V2_DISABLE_WS_COHERENT_IOSURFACE=1.
++                        let disable_ws = std::env::var("NM_V2_DISABLE_WS_COHERENT_IOSURFACE")
++                            .map(|v| !v.is_empty() && v != "0")
++                            .unwrap_or(false);
++                        if disable_ws {
++                            return false;
++                        }
+                     }
+                 }
+             }

@@ -68,6 +68,8 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0028-native-metal-p8-wait-fence-status-poll.patch",
     "patches/native-metal/0029-native-metal-p9-unlocked-bo-free.patch",
     "patches/native-metal/0030-native-metal-p10-skip-user-cvac-imported.patch",
+    "patches/native-metal/0031-native-metal-p11-a750-linear-gmem-min-draws.patch",
+    "patches/native-metal/0032-native-metal-p12-ws-rw-coherent-iosurface.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

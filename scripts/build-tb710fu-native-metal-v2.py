@@ -64,6 +64,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0024-native-metal-p4-rust-lock-diag.patch",
     "patches/native-metal/0025-native-metal-p5-function-shader-cache.patch",
     "patches/native-metal/0026-native-metal-p6-lockless-pso-arenas.patch",
+    "patches/native-metal/0027-native-metal-p7-async-ios-destroy.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

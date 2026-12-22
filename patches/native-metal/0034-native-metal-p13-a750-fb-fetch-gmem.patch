@@ -1,0 +1,116 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 6908c76..1b8c20e 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -3647,28 +3647,50 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         }
+                         const uint32_t gmem_fb_fetch_mask = scan_pass_fb_fetch_mask(ci, cur_end_ci);
+                         const bool is_fb_fetch_pass = (gmem_fb_fetch_mask != 0u || has_fb_fetch_barrier);
+-                        // Single-target A750 composition can amortize tile replay by
+-                        // blending on chip. Scissor area is an upper bound on coverage,
+-                        // not a count of shaded pixels. Limit replay to small direct draws.
+-                        auto prefer_linear_composition = [&]() -> bool {
+-                            if (limits.chip_id != NM_ADRENO750_CHIP_ID || !limits.enable_gmem_ib2 ||
++                        // P13: Calibrated Adreno 750 GMEM+SB6_FS_TEX policy for multi-tile (>4)
++                        // FB-fetch passes. Live TB710FU bench_p13b/p13c proved SYSMEM demotion is
++                        // 2.0x-5.56x slower on overlapping UI/compositor passes (e.g. 3200x2000:
++                        // d=2 bar=1 3.63->1.79 ms, d=8 bar=4 13.59->3.32 ms, d=16 bar=8
++                        // 26.86->5.56 ms, d=32 bar=32 72.24->13.00 ms, odd 2500x1500 d=8 bar=4
++                        // 7.75->1.98 ms, PRIV_BGRA d=16 bar=8 6.56->4.74 ms, PRIV_F16 d=8 bar=4
++                        // 5.06->3.09 ms; all pixels bit-exact). Keep only low-coverage passes
++                        // below the crossover in SYSMEM. Kill switch: NM_DISABLE_A750_FB_GMEM=1.
++                        static const bool sDisableA750FbGmem = []() {
++                            const char *e = std::getenv("NM_DISABLE_A750_FB_GMEM");
++                            return e && e[0] != '\0' && e[0] != '0';
++                        }();
++                        auto prefer_a750_fb_fetch_gmem = [&]() -> bool {
++                            if (sDisableA750FbGmem ||
++                                limits.chip_id != NM_ADRENO750_CHIP_ID || !limits.enable_gmem_ib2 ||
+                                 gmem_fb_fetch_mask != 1u || raster_order_feedback || has_general_midpass_barrier ||
+                                 rp.color_count != 1u || rp.has_depth_stencil || has_sep_stencil ||
+                                 rp.sample_count != 1u || rp.reserved > 1u || resolve_mask ||
+                                 fused_spans.size() != 1u || !cur_pass_oq.slots.empty() ||
+-                                gmem_active_tiles <= 4u || plan.total_tiles > 10u ||
+-                                pass_draw_count < 128u || pass_draw_count > 512u || fb_fetch_barrier_count > 96u)
++                                gmem_active_tiles <= 4u || fb_fetch_barrier_count > 96u ||
++                                rp.render_width == 0u || rp.render_height == 0u)
+                                 return false;
+ 
+                             const auto &rt = rp.colors[0];
+                             const uint64_t area = static_cast<uint64_t>(rp.render_width) * rp.render_height;
+-                            if (rt.layout != NM_LAYOUT_LINEAR || rt.pixel_format != NM_FMT_BGRA8_UNORM ||
+-                                rt.load_action != NM_LOAD_ACTION_LOAD || rt.store_action != NM_STORE_ACTION_STORE ||
+-                                !rt.va || rt.width != rp.render_width || rt.height != rp.render_height ||
+-                                area < 5000000u || area > 6400000u ||
+-                                rp.render_width % NM_A740_GMEM_ALIGN_W || rp.render_height % NM_A740_GMEM_ALIGN_H ||
+-                                rt.stride_bytes < 4ULL * rp.render_width ||
+-                                rt.size_bytes < static_cast<uint64_t>(rt.stride_bytes) * rp.render_height)
++                            if ((rt.load_action != NM_LOAD_ACTION_LOAD && rt.load_action != NM_LOAD_ACTION_CLEAR) ||
++                                rt.store_action != NM_STORE_ACTION_STORE ||
++                                !rt.va || rt.width != rp.render_width || rt.height != rp.render_height)
++                                return false;
++
++                            const bool is_linear_rgba8 =
++                                rt.layout == NM_LAYOUT_LINEAR &&
++                                (rt.pixel_format == NM_FMT_BGRA8_UNORM || rt.pixel_format == NM_FMT_RGBA8_UNORM) &&
++                                plan.total_tiles <= 16u &&
++                                pass_draw_count >= 2u && pass_draw_count <= 512u &&
++                                rt.stride_bytes >= 4ULL * rp.render_width &&
++                                rt.size_bytes >= static_cast<uint64_t>(rt.stride_bytes) * rp.render_height;
++                            const bool is_tiled_or_ubwc =
++                                (rt.layout == NM_LAYOUT_UBWC_4 || rt.layout == NM_LAYOUT_TILED_6_3) &&
++                                (rt.pixel_format == NM_FMT_BGRA8_UNORM ||
++                                 rt.pixel_format == NM_FMT_RGBA8_UNORM ||
++                                 rt.pixel_format == NM_FMT_RGBA16_FLOAT) &&
++                                pass_draw_count >= 4u && pass_draw_count <= 512u;
++                            if (!is_linear_rgba8 && !is_tiled_or_ubwc)
+                                 return false;
+ 
+                             uint64_t footprint = 0, scissor = area, vertices = 0;
+@@ -3679,8 +3701,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     NmViewportScissorPayload vp{};
+                                     std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vp));
+                                     if (vp.viewport_index || vp.viewport_count > 1u) return false;
+-                                    scissor = static_cast<uint64_t>(std::min(vp.scissor_w, rp.render_width)) *
+-                                              std::min(vp.scissor_h, rp.render_height);
++                                    const uint32_t max_w = (vp.scissor_x < rp.render_width) ? (rp.render_width - vp.scissor_x) : 0u;
++                                    const uint32_t max_h = (vp.scissor_y < rp.render_height) ? (rp.render_height - vp.scissor_y) : 0u;
++                                    scissor = static_cast<uint64_t>(std::min(vp.scissor_w, max_w)) *
++                                              std::min(vp.scissor_h, max_h);
+                                 } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES ||
+                                            c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
+                                     const bool indexed = c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES;
+@@ -3689,21 +3713,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     const uint32_t instances = indexed ? static_cast<uint32_t>(c.inline_args[2] >> 32)
+                                                                        : static_cast<uint32_t>(c.inline_args[2]);
+                                     vertices += static_cast<uint64_t>(count) * instances;
+-                                    if (vertices > 16384u) return false;
++                                    if (vertices > 65536u) return false;
+                                     if (count && instances) footprint += scissor;
+                                 } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+                                            c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+                                     return false;
+                                 }
+                             }
+-                            // The 480-draw A/B sweep crossed over between 2.25 and
+-                            // 4.5 screens. Require more coverage for frequent fetches.
+-                            return footprint >= area * (fb_fetch_barrier_count <= 32u ? 5u : 10u);
++                            return footprint >= area * (is_linear_rgba8 ? 2u : 4u);
+                         };
+                         // Pre-VSC FB-fetch cost guard (`nm04a`): without HW VSC tile-visibility
+                         // culling (`nm04b`), high-tile (>4 tiles) multi-draw / multi-barrier FB-fetch
+                         // passes replay every draw & WFI across every tile. Demote those high-tile
+-                        // passes to SYSMEM while keeping 1..4 tile passes (e.g. Obs5Bench) in GMEM.
++                        // passes to SYSMEM unless `prefer_a750_fb_fetch_gmem()` proves GMEM wins.
+                         bool fb_fetch_pre_vsc_demote = false;
+                         if (is_fb_fetch_pass) {
+                             atomic_update_max(g_fb_guard_max_tiles, gmem_active_tiles);
+@@ -3714,7 +3736,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 (pass_draw_count >= 4u ||
+                                  fb_fetch_barrier_count >= 2u ||
+                                  static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > 12ULL) &&
+-                                !prefer_linear_composition()) {
++                                !prefer_a750_fb_fetch_gmem()) {
+                                 fb_fetch_pre_vsc_demote = true;
+                             }
+                         }

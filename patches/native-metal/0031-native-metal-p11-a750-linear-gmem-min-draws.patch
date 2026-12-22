@@ -1,0 +1,43 @@
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2498,6 +2498,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     const char *e = getenv("NATIVE_METAL_DISABLE_A750_VSC_GMEM");
+                                     return e && e[0] != '\0' && e[0] != '0';
+                                 }();
++                                // P11: Live A750 bench_gpu6 proved 1-3 draw 16x4-aligned LINEAR
++                                // IOSurface passes >= 3 tiles (1920x1200..3200x2000) run 1.5x-1.7x
++                                // slower in SYSMEM than GMEM+HW-VSC (e.g. 3200x2000 d=3: 4.41 ms vs
++                                // 2.57 ms at d=4!). Route >=1 draw on >=3 tiles to GMEM+VSC; keep
++                                // d=0 clears in SYSMEM. Kill switch: NATIVE_METAL_A750_LINEAR_GMEM_MIN_DRAWS=4.
++                                static const uint32_t sA750LinearGmemMinDraws = []() -> uint32_t {
++                                    const char *e = getenv("NATIVE_METAL_A750_LINEAR_GMEM_MIN_DRAWS");
++                                    if (!e || e[0] == '\0') return 1u;
++                                    const long v = strtol(e, nullptr, 10);
++                                    return (v >= 1 && v <= 64) ? static_cast<uint32_t>(v) : 1u;
++                                }();
+                                 // v174 A750 Smart GMEM+HW-VSC Policy (mirrors Android Qualcomm Vulkan / Turnip):
+                                 // 1. Keep multi-draw 3D passes (UBWC4/TILED6_3 G-buffer, lighting, shadow, UI)
+                                 //    in on-chip 3 MiB GMEM + HW-VSC + LRZ (~40-55% less LPDDR5X traffic).
+@@ -2506,9 +2517,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 //    writes, single compressed UBWC store — verified -2.6 GB/s & -0.2 ms!).
+                                 //    Keep LINEAR unpadded surfaces (e.g. WindowServer 3000x2120 stride=12000 < 12032)
+                                 //    in SYSMEM so they never hit slow per-tile A2D store_cp_blit.
+-                                // TB710FU A750: keep 0..3 draw LINEAR clears and unpadded LINEAR targets in
+-                                // SYSMEM, while allowing 16x4-aligned multi-draw LINEAR IOSurface passes
+-                                // (e.g. Weather 2400x1328 26-draw sky & WindowServer composite) into GMEM+VSC.
++                                // TB710FU A750: keep 0-draw LINEAR clears and unpadded LINEAR targets in
++                                // SYSMEM, while allowing 16x4-aligned LINEAR IOSurface passes (>=1 draw on
++                                // >=3 tiles, tunable via NATIVE_METAL_A750_LINEAR_GMEM_MIN_DRAWS) into GMEM+VSC.
+                                 const bool a750_gmem_clear_ubwc =
+                                     is_a750_chip && !sDisableA750VscGmem &&
+                                     has_tiled_or_ubwc && !has_linear_color &&
+@@ -2526,7 +2537,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                      ((plan.total_tiles >= 2u && has_transient_depth &&
+                                        early_draw_count >= 4u && early_draw_count <= 512u) ||
+                                       (!sDisableA750VscGmem &&
+-                                       ((plan.total_tiles >= 3u && early_draw_count >= 4u) ||
++                                       ((plan.total_tiles >= 3u &&
++                                         early_draw_count >= sA750LinearGmemMinDraws) ||
+                                         (plan.total_tiles == 2u && early_draw_count >= 8u) ||
+                                         (plan.total_tiles == 1u && early_draw_count >= 8u)))));
+                                 const bool multi_tile_heavy =

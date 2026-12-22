@@ -1,0 +1,144 @@
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -161,6 +161,14 @@ bool hw_vsc_disabled() {
+     return disabled;
+ }
+ 
++bool fb_fetch_hw_vsc_disabled() {
++    static const bool disabled = []() {
++        const char *env = std::getenv("NM_DISABLE_FB_FETCH_HW_VSC");
++        return env && env[0] != '\0' && env[0] != '0';
++    }();
++    return disabled;
++}
++
+ bool vsc_gmem_tiled_1x_enabled() {
+     static const bool enabled = []() {
+         const char *env = std::getenv("NATIVE_METAL_VSC_GMEM_TILED_1X");
+@@ -2034,7 +2042,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 // OPT-NM1: Inside a GMEM tile replay, FB-fetch coherency needs only on-chip
+                 // WFI + UCHE invalidate + WFI (zero CCU clean, zero DDR roundtrip!).
++                // During VS-only HW VSC binning (binning_only), no FS/RB writes occur.
+                 if (fb_fetch_only) {
++                    if (pstate.binning_only) {
++                        return NM_EMIT_OK;
++                    }
+                     return dst_writer.emit_a740_gmem_fb_fetch_barrier();
+                 }
+                 // Inside a GMEM tile replay: sync UCHE/WFI without flushing CCU to SYSMEM mid-tile.
+@@ -3861,7 +3873,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     const long v = std::strtol(e, nullptr, 10);
+                                     if (v >= 1 && v <= 512) return static_cast<uint32_t>(v);
+                                 }
+-                                return 16u;
++                                return 5u;
+                             }();
+                             if ((!saw_draw || has_unsc_draw) && pass_draw_count < sUnscMinDraws) {
+                                 return false;
+@@ -3941,7 +3953,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     if (ch.load_fb_after) body_ib1 += 10ULL;
+                                 }
+                                 b.ib1_words = b.ib1_words - tiles * old_body_ib1 + tiles * body_ib1;
+-                                b.ib2_words = body_ib2 + fb_desc_dw;
++                                b.ib2_words = body_ib2 + ((fb_desc_dw + 15ULL) & ~15ULL);
+                             }
+                             b.combined_words = ((b.ib1_words + 15ULL) & ~15ULL) + b.ib2_words;
+                         };
+@@ -3982,7 +3994,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             ((gmem_active_tiles >= 3u && pass_draw_count >= 4u) ||
+                              (gmem_active_tiles == 2u && pass_draw_count >= 8u));
+                         const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&
+-                            !body_batch.words.empty() && !is_fb_fetch_pass &&
++                            !body_batch.words.empty() &&
++                            (!is_fb_fetch_pass || !fb_fetch_hw_vsc_disabled()) &&
+                             vsc_tile_draw_fit && plan_gmem_vsc_pipes(plan, vsc_plan);
+                         const bool vsc_eligible_base = vsc_pipes_ok;
+                         if (log_vsc_enabled()) {
+@@ -3990,7 +4003,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             if (!vsc_bo_ready) g_vsc_diag_no_bo.fetch_add(1u, std::memory_order_relaxed);
+                             else if (gmem_active_tiles <= 1u) g_vsc_diag_tile1.fetch_add(1u, std::memory_order_relaxed);
+                             else if (!gmem_budget.use_ib2) g_vsc_diag_no_ib2.fetch_add(1u, std::memory_order_relaxed);
+-                            else if (is_fb_fetch_pass) g_vsc_diag_fb_fetch.fetch_add(1u, std::memory_order_relaxed);
++                            else if (is_fb_fetch_pass && fb_fetch_hw_vsc_disabled()) g_vsc_diag_fb_fetch.fetch_add(1u, std::memory_order_relaxed);
+                             else if (!vsc_tile_draw_fit) g_vsc_diag_few_draws.fetch_add(1u, std::memory_order_relaxed);
+                             else if (!vsc_pipes_ok) g_vsc_diag_pipes.fetch_add(1u, std::memory_order_relaxed);
+                             if ((dg % 500u) == 0u) {
+@@ -4366,7 +4379,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             // Hardware VSC Binning Pass: run VS-only binning IB2 (zero CP_LOAD_STATE6_FRAG,
+                             // zero ZPASS_DONE occlusion queries) once in BINNING_PASS mode to populate
+                             // per-tile visibility streams (and hardware LRZ!) before tile replay!
+-                            const bool run_hw_vsc = use_hw_vsc && !split_body_for_fb_load &&
++                            // P15: On A7XX, CP_SET_BIN_DATA5_OFFSET + CP_SET_VISIBILITY_OVERRIDE(0) works
++                            // seamlessly with split IB2 + IB1 SB6_FS_TEX reload chunks (no CP_SKIP_IB2).
++                            const bool run_hw_vsc = use_hw_vsc &&
+                                                     gmem_budget.use_ib2 && static_cast<uint32_t>(body_batch.words.size()) > 0u &&
+                                                     !binning_body_batch.words.empty();
+ 
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2476,11 +2476,23 @@ static inline BOOL nm_v2_is_window_server_proc(void) {
+ static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
+     return 64ULL * 1024ULL * 1024ULL;
+ }
+-// Dedicated bounded owned TEXTURE_2D BO reuse pool (R11: 32 MiB single-RT / 64 MiB total / 64 count
+-// with 1.5s TTL so active Chrome/Minecraft staging and RT traffic stays warm without per-frame
+-// BoAlloc/BoMap/BoUnmap churn while still draining cleanly to 0 MiB at idle and on PROC_LIMIT_WARN).
++static inline BOOL nm_v2_legacy_pool_caps(void) {
++    static BOOL sLegacy = NO;
++    static dispatch_once_t sOnce;
++    dispatch_once(&sOnce, ^{
++        const char *e = getenv("NM_V2_LEGACY_POOL_CAPS");
++        sLegacy = (e != nullptr && e[0] != '\0' && e[0] != '0');
++    });
++    return sLegacy;
++}
++// Dedicated bounded owned TEXTURE_2D BO reuse pool (P15: 32 MiB single-RT / 192 MiB WindowServer
++// / 64 MiB client / 64 count with 5s TTL so 3200x2000 compositor RTs stay warm without per-frame
++// BoAlloc/BoFree churn while still draining cleanly to 0 MiB at idle and on PROC_LIMIT_WARN).
+ static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
+ static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
++    if (!nm_v2_legacy_pool_caps() && nm_v2_is_window_server_proc()) {
++        return 192ULL * 1024ULL * 1024ULL;
++    }
+     return 64ULL * 1024ULL * 1024ULL;
+ }
+ static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
+@@ -3100,7 +3112,8 @@ static inline uint64_t nm_v2_desc_arena_chunk_bytes(void) {
+     return nm_v2_is_window_server_proc() ? kNMV2DescArenaChunkBytesWs : kNMV2DescArenaChunkBytesClient;
+ }
+ static inline NSUInteger nm_v2_iosurface_idle_max_count(void) {
+-    return nm_v2_is_window_server_proc() ? 128u : 32u;
++    if (nm_v2_is_window_server_proc()) return 128u;
++    return nm_v2_legacy_pool_caps() ? 32u : 64u;
+ }
+ // R9: With Adreno740 O(pages) phys_index_ preflight, coherent RO IOSurface imports are enabled by
+ // default (zero map/submit/complete CPU cache maintenance); set NATIVE_METAL_IOSURFACE_ALLOW_RO=0
+@@ -3110,16 +3123,21 @@ static inline BOOL nm_v2_iosurface_allow_ro_import(void) {
+     return !(env && env[0] == '0');
+ }
+ static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
+-    return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
++    if (nm_v2_is_window_server_proc()) return 160ULL * 1024ULL * 1024ULL;
++    return nm_v2_legacy_pool_caps() ? (16ULL * 1024ULL * 1024ULL) : (96ULL * 1024ULL * 1024ULL);
+ }
+ static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
+-    return nm_v2_is_window_server_proc()
+-        ? (1500ULL * 1000ULL * 1000ULL)
+-        : (750ULL * 1000ULL * 1000ULL);
++    if (nm_v2_is_window_server_proc() || !nm_v2_legacy_pool_caps()) {
++        return 1500ULL * 1000ULL * 1000ULL;
++    }
++    return 750ULL * 1000ULL * 1000ULL;
+ }
+ static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
+-    // P7: Fit two concurrent full-screen 3200x2000 BGRA IOSurfaces (~25 MiB each) in flight on WindowServer.
+-    return nm_v2_is_window_server_proc() ? (64ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
++    // P7/P15: Fit concurrent full-screen 3200x2000 BGRA IOSurfaces (~25 MiB each) in flight.
++    if (nm_v2_is_window_server_proc() || !nm_v2_legacy_pool_caps()) {
++        return 64ULL * 1024ULL * 1024ULL;
++    }
++    return 16ULL * 1024ULL * 1024ULL;
+ }
+ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
+ static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
